@@ -288,8 +288,11 @@ impl Pool {
     }
 
     fn help(&self) {
+        // (The thread that called `each` waits for this one's share, at its own priority.)
+        let mut priority = crate::cores::Priority::new();
         let mut state = self.state();
         loop {
+            priority.keep();
             let Some((work, i)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;

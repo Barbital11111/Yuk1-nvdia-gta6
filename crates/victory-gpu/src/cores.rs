@@ -105,3 +105,48 @@ mod tests {
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
     }
 }
+
+// (Port of trustno1-coder/VIctory-NVIDIA 80c70b7, through clankenjoyer/scarlet-fps f52eefb.)
+/// Whether the threads the submitting thread waits for run at its priority
+/// (`VICTORY_HELPER_PRIORITY`, on unless `0`): above normal, ahead of the
+/// title's threads and of the threads that translate lists. They are the
+/// threads that spread its work (`shadow::wide`, the pools of `land`).
+///
+/// The submitting thread has been above normal since `queue::behind`, and on
+/// a processor where the title's threads keep every core busy it stands
+/// waiting for helpers at normal priority that are not running. Measured
+/// upstream on an i5-12400F (6 cores, 12 threads), medians of 5-second
+/// windows in the world, off / on: 8.6 / 9.6 fps, refreshes 23.1 / 17.6 ms a
+/// frame, waiting for the heaps' records 6.2 / 2.5 ms, the card idle behind
+/// the submitting thread 24.7 / 13.2 ms.
+fn helpers_raised() -> bool {
+    crate::toggled!("VICTORY_HELPER_PRIORITY")
+}
+
+/// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
+/// each piece of work; it asks the system only when the switch has changed.
+pub(crate) struct Priority {
+    applied: Option<bool>,
+}
+
+impl Priority {
+    pub(crate) fn new() -> Self {
+        let mut priority = Self { applied: None };
+        priority.keep();
+        priority
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let on = helpers_raised();
+        if self.applied == Some(on) {
+            return;
+        }
+        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        self.applied = Some(on);
+    }
+}
