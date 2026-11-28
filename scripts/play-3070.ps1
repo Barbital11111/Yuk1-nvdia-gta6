@@ -5,7 +5,8 @@ param(
     [int]$CardBuffersMB = 1024,
     [int]$CardWindowsMB = 512,
     [int]$Relay = 2,
-    [int]$LandThreads = 4,
+    [int]$LandThreads = 8,
+    [switch]$LandSkip,
     [int]$InPlace = 0,
     [switch]$PairsFirst,
     [switch]$NoDeepSkips,
@@ -88,6 +89,8 @@ $set = [ordered]@{
     VICTORY_GATHER_DISPATCH      = '0'
     VICTORY_RELAY                = "$Relay"
     VICTORY_LAND_THREADS         = "$LandThreads"
+    # -LandSkip: pieces a fetch already holds as they are now are left out of the merge.
+    VICTORY_LAND_SKIP            = "$([int][bool]$LandSkip)"
     VICTORY_INPLACE              = "$InPlace"
     VICTORY_WC_BAR               = "$([int][bool]$WcBar)"
     VICTORY_WC_BAR_TRY           = "$([int][bool]$WcBar)"
