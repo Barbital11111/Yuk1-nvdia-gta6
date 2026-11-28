@@ -18,6 +18,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use super::dsp_convolve::Convolver;
 use super::xasync::E_INVALIDARG;
@@ -25,7 +26,10 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
-const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+/// XDSP_E_NO_DEVICE_RESOURCES: the connection's stream limit is used up.
+const NO_DEVICE_RESOURCES: HRESULT = 0x8AC8_10A2_u32 as i32;
+/// XDSP_E_NOT_ALL_HANDLES_DEACTIVATED: disconnect with streams still active.
+const NOT_ALL_HANDLES_DEACTIVATED: HRESULT = 0x8AC8_10A4_u32 as i32;
 
 const CONVOLUTION: u32 = 1;
 /// XDspActivationOptions: a per-channel IR and deinterleaved blocks both
@@ -54,19 +58,36 @@ pub struct StreamDesc {
 /// The status block a stream's owner polls.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
-    reserved: u32,
-    result: HRESULT,
+    submitted: AtomicU32,
+    completed: AtomicU32,
+    reserved: AtomicU32,
+    result: AtomicI32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Status>() == 16);
+    assert!(std::mem::align_of::<Status>() == 4);
+    assert!(std::mem::offset_of!(Status, submitted) == 0);
+    assert!(std::mem::offset_of!(Status, completed) == 4);
+    assert!(std::mem::offset_of!(Status, reserved) == 8);
+    assert!(std::mem::offset_of!(Status, result) == 12);
+};
+
+/// The work a stream does and the ticket of its last command. Held while a
+/// command runs, so tickets advance in order and each output buffer finishes
+/// before `status.completed` publishes it.
+struct Submit {
+    ticket: u32,
+    /// `None` for the FFT/IFFT transforms, which we do not compute.
+    convolver: Option<Convolver>,
 }
 
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    submit: Mutex<Submit>,
     status: Box<Status>,
-    /// `None` for the FFT/IFFT transforms, which we do not compute.
-    convolver: Option<Convolver>,
     deinterleaved: bool,
 }
 
@@ -114,12 +135,21 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     S_OK
 }
 
+/// Refuses while streams are active, as the GDK documents, since each one
+/// points at the connection. The client is kept, so the title can deactivate
+/// them and disconnect again.
 pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected
-    // once, after its streams.
+    // SAFETY: made by `XDspConnectWithMaximumStreamLimit`, not disconnected.
+    let connection = unsafe { &*dsp };
+    if *connection.active.lock().unwrap_or_else(|e| e.into_inner()) != 0 {
+        return NOT_ALL_HANDLES_DEACTIVATED;
+    }
+    // Checked under the lock but freed after it: the title finishes its
+    // `XDspActivate` and `XDspDeactivate` calls on this connection before this.
+    // SAFETY: as above, and no stream points at it any more; disconnected once.
     drop(unsafe { Box::from_raw(dsp) });
     S_OK
 }
@@ -182,7 +212,13 @@ pub extern "system" fn XDspActivate(
         ) {
             Some(convolver) => Some(convolver),
             None => {
-                tracing::warn!(ir_floats = { desc.ir_floats }, frames, channels, options, "audio DSP convolution stream refused");
+                tracing::warn!(
+                    ir_floats = { desc.ir_floats },
+                    frames,
+                    channels,
+                    options,
+                    "audio DSP convolution stream refused"
+                );
                 return E_INVALIDARG;
             }
         }
@@ -196,7 +232,7 @@ pub extern "system" fn XDspActivate(
         let dsp = unsafe { &*dsp };
         let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
         if *active >= dsp.max_streams {
-            return E_OUTOFMEMORY;
+            return NO_DEVICE_RESOURCES;
         }
         *active += 1;
     }
@@ -204,19 +240,25 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
-        status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
+        submit: Mutex::new(Submit {
+            ticket: 0,
+            convolver,
         }),
-        convolver,
+        status: Box::new(Status {
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            result: AtomicI32::new(S_OK),
+        }),
         deinterleaved: options & DEINTERLEAVED != 0,
     });
-    // SAFETY: checked non-null.
+    let raw = Box::into_raw(new);
+    // SAFETY: checked non-null; `raw` stays heap-allocated until
+    // `XDspDeactivate`, and `status` is derived from `raw` after releasing
+    // `Box` ownership so concurrent reads never alias a unique borrow.
     unsafe {
-        status.write(&*new.status);
-        stream.write(Box::into_raw(new));
+        status.write(std::ptr::from_ref(&*(*raw).status));
+        stream.write(raw);
     }
     S_OK
 }
@@ -243,12 +285,19 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    // SAFETY: a stream from `XDspActivate`, the title's command; a shared
+    // borrow avoids aliasing the `Status` block polled on other threads.
+    let (stream, command) = unsafe { (&*stream, &*command) };
+    // Held across the whole block, so tickets advance in order and each output
+    // buffer finishes before `completed` publishes it.
+    let mut submit = stream.submit.lock().unwrap_or_else(|e| e.into_inner());
+    let next = submit.ticket.wrapping_add(1);
+    submit.ticket = next;
+    stream.status.submitted.store(next, Ordering::Release);
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
         let mut written = false;
-        if let Some(convolver) = &mut stream.convolver
+        if let Some(convolver) = &mut submit.convolver
             && !command.input.is_null()
         {
             // SAFETY: the title's input and output buffers hold one block.
@@ -270,7 +319,11 @@ pub extern "system" fn XDspSubmitCommand(
                 // mix (one NaN in it makes every sample infinite). NaN and
                 // infinity become silence, the rest is held to [-1, 1].
                 for s in output.iter_mut() {
-                    *s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                    *s = if s.is_finite() {
+                        s.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                 }
             }
         }
@@ -279,14 +332,11 @@ pub extern "system" fn XDspSubmitCommand(
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    stream.status.result.store(S_OK, Ordering::Relaxed);
+    // Release-pairs with title threads polling `completed`, so the zeroed or
+    // wet output block and `result` are visible before `next` is observed.
+    stream.status.completed.store(next, Ordering::Release);
+    drop(submit);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -350,7 +400,12 @@ mod tests {
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe {
+            (
+                (*status).completed.load(Ordering::Acquire),
+                (*status).result.load(Ordering::Acquire),
+            )
+        };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
@@ -422,10 +477,220 @@ mod tests {
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         assert_eq!(ticket, 1);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe {
+            (
+                (*status).completed.load(Ordering::Acquire),
+                (*status).result.load(Ordering::Acquire),
+            )
+        };
         assert_eq!((completed, result), (ticket, S_OK));
         let energy: f32 = output.iter().map(|s| s * s).sum::<f32>() / BLOCK as f32;
         assert!(energy > 0.5, "wet return, energy {energy}");
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// XDspDisconnect: "All XDSP streams must be deactivated successfully
+    /// before calling this function"; otherwise it fails with
+    /// XDSP_E_NOT_ALL_HANDLES_DEACTIVATED. We take the error to leave the
+    /// client usable.
+    #[test]
+    fn disconnect_with_an_active_stream_is_refused() {
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x1_0000,
+                0,
+                1,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let transform = StreamDesc {
+            kind: 2,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(
+            XDspActivate(dsp, &transform, &mut status, &mut stream),
+            S_OK
+        );
+        assert_eq!(XDspDisconnect(dsp), NOT_ALL_HANDLES_DEACTIVATED);
+        // The client is still there for its stream.
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// XDspConnectWithMaximumStreamLimit: "XDspActivate returns
+    /// XDSP_E_NO_DEVICE_RESOURCES if this count is exceeded."
+    #[test]
+    fn activations_past_the_stream_limit_have_no_device_resources() {
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x1_0000,
+                0,
+                1,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let transform = StreamDesc {
+            kind: 2,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut first, mut second) =
+            (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &transform, &mut status, &mut first), S_OK);
+        assert_eq!(
+            XDspActivate(dsp, &transform, &mut status, &mut second),
+            NO_DEVICE_RESOURCES
+        );
+        assert_eq!(XDspDeactivate(first), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn status_abi_layout_and_ticket_wraparound() {
+        assert_eq!(std::mem::size_of::<Status>(), 16);
+        assert_eq!(std::mem::align_of::<Status>(), 4);
+        assert_eq!(std::mem::offset_of!(Status, submitted), 0);
+        assert_eq!(std::mem::offset_of!(Status, completed), 4);
+        assert_eq!(std::mem::offset_of!(Status, reserved), 8);
+        assert_eq!(std::mem::offset_of!(Status, result), 12);
+
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                4,
+                2,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let desc = StreamDesc {
+            kind: 2,
+            options: 0,
+            frames: 0x200,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // SAFETY: our active stream, no other thread accesses it here.
+        unsafe { &*stream }.submit.lock().unwrap().ticket = u32::MAX - 1;
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            reserved: 0,
+        };
+        // SAFETY: `status` stays alive until `XDspDeactivate` below.
+        let status = unsafe { &*status };
+        for expected in [u32::MAX, 0, 1] {
+            let mut ticket = 123;
+            assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+            assert_eq!(ticket, expected);
+            assert_eq!(status.submitted.load(Ordering::Acquire), expected);
+            assert_eq!(status.completed.load(Ordering::Acquire), expected);
+            assert_eq!(status.result.load(Ordering::Acquire), S_OK);
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn concurrent_submit_commands_issue_unique_monotonic_tickets() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        const ITERS: usize = 4_000;
+        const TOTAL: u32 = (THREADS * ITERS) as u32;
+
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                4,
+                2,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let desc = StreamDesc {
+            kind: 2,
+            options: 0,
+            frames: 0x200,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+
+        let stream_addr = stream as usize;
+        let start = Barrier::new(THREADS);
+        let mut all_tickets = Vec::with_capacity(TOTAL as usize);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let start = &start;
+                handles.push(scope.spawn(move || {
+                    let command = Command {
+                        gains: [1.0, 1.0],
+                        input: std::ptr::null(),
+                        output: std::ptr::null_mut(),
+                        reserved: 0,
+                    };
+                    let mut tickets = Vec::with_capacity(ITERS);
+                    start.wait();
+                    for _ in 0..ITERS {
+                        let mut ticket = 0;
+                        let hr =
+                            XDspSubmitCommand(stream_addr as *mut Stream, &command, &mut ticket);
+                        assert_eq!(hr, S_OK);
+                        tickets.push(ticket);
+                    }
+                    tickets
+                }));
+            }
+            for h in handles {
+                all_tickets.extend(h.join().unwrap());
+            }
+        });
+
+        // SAFETY: `status` stays alive until `XDspDeactivate` below.
+        let status = unsafe { &*status };
+        assert_eq!(status.submitted.load(Ordering::Acquire), TOTAL);
+        assert_eq!(status.completed.load(Ordering::Acquire), TOTAL);
+        assert_eq!(status.result.load(Ordering::Acquire), S_OK);
+
+        all_tickets.sort_unstable();
+        let expected: Vec<u32> = (1..=TOTAL).collect();
+        assert_eq!(all_tickets, expected);
+
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
