@@ -1064,7 +1064,7 @@ fn emit_forms(
         ];
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+                let again = emit_program_plain(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
                     return again;
@@ -1138,7 +1138,7 @@ fn emit_forms(
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
-                    let again = emit_program(c, native, p, st, io, res);
+                    let again = emit_program_plain(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
                         return again;
@@ -1187,7 +1187,7 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves(|| emit_program_plain(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
                         return if exact { local } else { exactly(local) };
@@ -1195,7 +1195,7 @@ fn emit_forms(
                 }
             }
             if idiom(p, st) == exact {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                let local = lower::with_local_waves(|| emit_program_plain(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
                     return if exact { local } else { exactly(local) };
@@ -1207,14 +1207,14 @@ fn emit_forms(
             if !strict {
                 for (name, f) in &forms {
                     if let Some((p, st, io, res)) = f {
-                        let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                        let local = lower::with_local_waves_any(|| emit_program_plain(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
                             return exactly(local);
                         }
                     }
                 }
-                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                let local = lower::with_local_waves_any(|| emit_program_plain(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
                     return exactly(local);
@@ -1230,20 +1230,20 @@ fn emit_forms(
             let bases = [forms[0].1.as_ref(), forms[1].1.as_ref()];
             for (name, f) in [("without early-outs", bases[0]), ("without skips", bases[1])] {
                 if let Some((p, st, io, res)) = f {
-                    let again = lower::with_loose_lds(|| emit_program(c, native, p, st, io, res));
+                    let again = lower::with_loose_lds(|| emit_program_plain(c, native, p, st, io, res));
                     report(&format!("loose LDS (APPROXIMATE), {name}"), &again);
                     if done(&again) {
                         return exactly(again);
                     }
                 }
             }
-            let again = lower::with_loose_lds(|| emit_program(c, native, p, st, io, res));
+            let again = lower::with_loose_lds(|| emit_program_plain(c, native, p, st, io, res));
             report("loose LDS (APPROXIMATE)", &again);
             if done(&again) {
                 return exactly(again);
             }
             if local_on && !exact_only {
-                let local = lower::with_loose_lds(|| lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res)));
+                let local = lower::with_loose_lds(|| lower::with_local_waves_any(|| emit_program_plain(c, native, p, st, io, res)));
                 report("loose LDS + local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
                     return exactly(local);
@@ -1264,7 +1264,7 @@ fn emit_forms(
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                Err(_) => emit_program_plain(c, native, p, st, io, res),
             }
         }
         other => other,
@@ -1305,7 +1305,7 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    emit_program_plain(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
 /// `p` translated with the joins of its descriptors chosen by control flow copied for each way
@@ -1344,7 +1344,7 @@ fn split_choices(
         let st = structure::structure(&form).ok()?;
         let io = io::raise(&form, native).ok()?;
         let res = resource::track(&form, &native.layout, native.stage, Some(&st)).ok()?;
-        match emit_program(c, native, &form, &st, &io, &res) {
+        match emit_program_plain(c, native, &form, &st, &io, &res) {
             Err(ShaderError::Unsupported { what, .. }) if what == lower::CHOSEN => {
                 form = ir::split_joins(&form, &joins(&res))?;
             }
@@ -1391,7 +1391,7 @@ fn widen(
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, &io, &res);
+        let r = emit_program_plain(c, native, p, &st, &io, &res);
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -1506,11 +1506,87 @@ fn paired(
         }
         wide.extend(lanes);
     };
-    lower::with_paired_lanes(|| emit_program(c, native, p, &st, io, res))
+    lower::with_paired_lanes(|| emit_program_plain(c, native, p, &st, io, res))
+}
+
+/// Which programs get the branches that close or leave their loops taken by each host wave
+/// together where cross-lane code depends on the wave ([`emit_program`]):
+/// - unset or `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - `2`: every compute program;
+/// - `0`: none, as before.
+fn loops_wave(native: &NativeProgram) -> bool {
+    if native.stage != HwStage::Cs {
+        return false;
+    }
+    match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("2") => true,
+        _ => native.wave64 && lower::host_max_wave() == 32,
+    }
+}
+
+/// [`emit_program_plain`]; a program that comes out depending on the host's waves is
+/// translated once more with the per-lane branches that close or leave its loops taken by
+/// each host wave together ([`structure::structure_wide_host`]), and that translation is the
+/// one given if it needs no wider waves.
+///
+/// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
+/// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
+/// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
+/// exchange between the halves of a console wave behind the loop saw a part of the wave.
+/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game, build 1.0.2.1,
+/// capture water2): the tiles with local lights never counted themselves in (the lanes
+/// without one arrived later and wrote "no lane" over their ballot), their list stayed empty
+/// and those tiles of the water kept no light: dark rectangles beside lit objects.
+fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let first = emit_program_plain(c, native, p, st, io, res);
+    let Ok((_, Some(wave))) = &first else {
+        return first;
+    };
+    if !loops_wave(native) || !st.host_wide.is_empty() {
+        return first;
+    }
+    let loops = lower::loop_branches(p, st);
+    if loops.is_empty() {
+        return first;
+    }
+    let needs = lower::take_needs();
+    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        emit_program_plain(c, native, p, &st, io, &res)
+    });
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    match again {
+        Ok((shader, Some(w))) if w <= *wave => {
+            if why {
+                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
+            }
+            lower::take_needs();
+            Ok((shader, Some(w)))
+        }
+        other => {
+            if why {
+                let what = match &other {
+                    Ok((_, w)) => format!("wave {w:?}"),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
+            }
+            lower::set_needs(needs);
+            first
+        }
+    }
 }
 
 /// The translated program, and the wave size it requires of the host.
-fn emit_program(
+fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
