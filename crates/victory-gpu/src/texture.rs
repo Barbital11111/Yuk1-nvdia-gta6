@@ -604,6 +604,39 @@ pub(crate) fn host_written(resource: This) {
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// Whether any byte of `from .. to` lies in the memory of a texture the host
+/// GPU copied into ([`host_written`]): that memory still holds what the
+/// texture's bytes were before the copy, and a host copy filled from it would
+/// put them back (the fork's "confetti faces": a character's baked skin drawn
+/// as coloured specks, a whole scene's blue face).
+pub(crate) fn host_wrote_memory(from: usize, to: usize) -> bool {
+    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    map.iter().any(|(at, d)| *at < to as u64 && *at + d.0 > from as u64)
+}
+
+#[cfg(test)]
+mod host_wrote_tests {
+    use super::{HOST_WRITTEN_AT, host_wrote_memory};
+
+    #[test]
+    fn bytes_inside_or_over_a_host_written_texture_are_recognised() {
+        const AT: u64 = 0x7000_0000;
+        const BYTES: u64 = 0x10_0000;
+        let at = AT as usize;
+        let map = |e: std::sync::PoisonError<_>| e.into_inner();
+        HOST_WRITTEN_AT.lock().unwrap_or_else(map).insert(AT, (BYTES, 4, 4, 1, 41, 0));
+        assert!(host_wrote_memory(at + 0x100, at + 0x200), "inside");
+        assert!(host_wrote_memory(at + 0xf_ff00, at + 0x10_0100), "over the last byte");
+        assert!(host_wrote_memory(at - 0x10, at + 0x10), "over the first byte");
+        assert!(host_wrote_memory(at, at + BYTES as usize), "all of it");
+        assert!(!host_wrote_memory(at, at), "nothing asked for");
+        assert!(!host_wrote_memory(at - 0x1000, at - 0x800), "before it");
+        assert!(!host_wrote_memory(at + 0x10_0000, at + 0x10_1000), "after it");
+        assert!(!host_wrote_memory(at + 0x10_0000, at), "an empty range past it");
+        HOST_WRITTEN_AT.lock().unwrap_or_else(map).remove(&AT);
+    }
+}
+
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
 /// copied into ([`host_written`]). Its own host copy is filled from title

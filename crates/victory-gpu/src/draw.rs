@@ -1520,6 +1520,11 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Textures picked by index found changed, whose bytes live in the memory of a
+/// texture the host GPU copied into: left to the host's own copy rather than
+/// uploaded from title memory, which never got that copy's texels.
+pub(crate) static HEAP_TEXTURES_HOST_WROTE: AtomicU64 = AtomicU64::new(0);
+
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
@@ -3930,6 +3935,27 @@ impl State {
                     again_in = 1;
                 }
                 cause = crate::texture::cause::CHANGED;
+                // The memory this view reads is the memory of a texture the
+                // host GPU copied into (a copy or a resolve into it): title
+                // memory still holds what those bytes were before that write, so
+                // an upload from it puts the old texels back over the card's
+                // own — the fork this tree takes its visuals from calls the
+                // result "confetti faces". The view keeps the host's copy,
+                // which is what it reads.
+                if crate::texture::host_wrote_memory(at as usize, (at + len) as usize) {
+                    let n = HEAP_TEXTURES_HOST_WROTE.fetch_add(1, Ordering::Relaxed);
+                    if n < 20 || n.is_multiple_of(1000) {
+                        tracing::warn!(
+                            slot = index,
+                            address = format_args!("{at:#x}"),
+                            bytes = len,
+                            left_to_the_host = n + 1,
+                            "a texture picked by index changed, but the host GPU wrote the memory it reads: left to the host's copy"
+                        );
+                    }
+                    host.texture_slot_done(index, write, None);
+                    continue;
+                }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
