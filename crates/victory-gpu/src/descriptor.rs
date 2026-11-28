@@ -1471,12 +1471,15 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
+    // (fxceless#2449) A null description is a null view in D3D12: the slot
+    // must not keep the view of a resource the title made it with before.
+    let [lo, hi, size, _] = words(desc).unwrap_or([0; 4]);
+    let address = u64::from(lo) | u64::from(hi) << 32;
+    if size != 0 {
         #[cfg(windows)]
         crate::loadmeter::view(address, u64::from(size), crate::loadmeter::ViewKind::Constant);
-        record(handle, View::Constant(address, size));
     }
+    record(handle, View::Constant(address, size));
 }
 
 /// Device method.

@@ -784,9 +784,11 @@ pub(crate) extern "system" fn create_stream(
             break;
         };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: a shader subobject has its bytecode at +8, which the
+            // slice a title's stream is in does not promise to be aligned
+            // (fxceless#2301).
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
@@ -882,6 +884,27 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    /// The slice a title's stream is in need not be 8-aligned: its bytecode is
+    /// read as it lies (fxceless#2301).
+    #[test]
+    fn a_stream_of_any_alignment_is_read() {
+        let vs = [1u8, 2, 3];
+        // One vertex shader subobject, starting one byte into the slice.
+        let mut stream = vec![0u8; 25];
+        stream[1..5].copy_from_slice(&1u32.to_le_bytes());
+        stream[9..17].copy_from_slice(&(vs.as_ptr() as u64).to_le_bytes());
+        stream[17..25].copy_from_slice(&(vs.len() as u64).to_le_bytes());
+        let desc = StreamDesc {
+            size: 24,
+            // SAFETY: byte 1 through byte 25 of `stream`.
+            stream: unsafe { stream.as_ptr().add(1) },
+        };
+        let mut p = std::ptr::null();
+        let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p);
+        assert_eq!(hr, S_OK);
+        assert_eq!(shaders(p), [("vertex", vs.to_vec())]);
     }
 
     #[test]
