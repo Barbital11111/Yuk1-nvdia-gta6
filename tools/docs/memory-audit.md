@@ -205,3 +205,52 @@ Tests: `pool::tests::a_pc_with_little_room_rests_staging_pieces_less_and_packs_t
 `host::send::tests::a_pc_with_little_room_keeps_one_submission_of_send_memory_spare` read the choices
 without the environment; `pool::tests::a_shorter_rest_and_packing_let_a_staging_block_empty` holds the
 behaviour of the shorter rest and the pack order in the pool itself.
+
+## Item 2, named (2026-11-29)
+
+The walker now names the groups it used to only size: `copystat::big_in` puts our own blocks of
+32 MiB and more (the `Counting` allocator's `BIG_AT`) into the allocation that holds them, each
+group lists what of ours is mapped in it, and one line sums the groups of 1 MB and more by name:
+
+    memory map, the groups of 1 MB and more: 8315 MB in 244 allocations named (ours), 3582 MB in
+    125 allocations with no name (the driver's or the system's): 4 of 1024.00 MB; ...
+
+Run 127 (`runs/3070-memmap-20261129-021523.log`, menu, 120 s, `scripts/play-3070.ps1 -Holders
+-MemoryMap 2`) and run 128 (`runs/3070-spare-20261129-022212.log`, same switches) read:
+
+| group | run 127 | run 128 | what of ours is mapped in it | reading |
+| --- | --- | --- | --- | --- |
+| 32 MB write-combined | 155 / 3,311 MB | 96 / 3,023 MB | list scratch, bytes a submission sends up, element strides by view heap slot | the runtime's upload segments, holding our upload buffers |
+| 64 MB write-combined | 31 / 1,984 MB | 48 / 3,064 MB | list scratch, bytes a submission sends up, staging of textures (a block) 128 MB | the same, in 64 MiB segments, and item 1's staging blocks |
+| 1024 MB | 4 / 2,744 MB | 4 / 2,501 MB | none (no CPU view) | the card's buffers: `VICTORY_CARD_BUFFERS_MB=1024` blocks, committed as the title fills them |
+| 32 MB | 31 / 974 MB | 32 / 1,020 MB | title buffer 468 MB, title memory 432 MB | the title's own things |
+| 8 MB | 35 / 269 MB | 31 / 240 MB | title memory 248 MB | the title's own things |
+
+So the 6.2 GB of run-118 is, by these two runs: the card's 1 GiB blocks (2.5-2.7 GB, live: it is the
+card's copy of title memory, and the walker cannot name it because nothing of it is mapped on the CPU
+side), the write-combined segments of the runtime's upload memory (5.0-6.1 GB for 131-857 MB of live
+upload buffers), and the title's own 32 MiB and 8 MiB things (1.2 GB, live).
+
+The write-combined part is the one worth acting on, and it is not the staging pool of item 1: the
+buffers are a list's scratch chunks (`host::HostList::scratch_at`: 256 KiB first, then 4 MiB, and
+`host.upload_buffer(len)` for a request past 4 MiB), which the runtime backs in segments of 32 or
+64 MiB. Run 128 made 4,017 of them in two minutes of the menu ("scratch chunks made since the start"
+in `copystat`'s "what holds it" line, which this change adds) and the segments came to 6,087 MB for
+the 857 MB those buffers map: seven times the bytes the buffers need. Freeing a chunk does not give a
+segment back, so the number to move is **the count of upload buffers alive at once**, not the count
+made: an arena of a few big upload heaps that lists carve chunks out of, and give back to, would put
+that count at two or three instead of hundreds.
+
+Not settled by these runs, and what the next one should answer:
+
+- why `holders` counts 886 mapped list-scratch ranges where the lists count 220 chunks alive: either
+  entries of freed buffers stay in the registry (`holders::gone_with` not reached), or the buffers
+  made for a request past 4 MiB are not counted with them;
+- whether the segments follow the buffers alive or the buffers made: the two runs above differ in
+  both numbers, so an A/B with `VICTORY_SCRATCH_SPARE_MB` (0, 128, 512) and a gameplay run, where
+  the scratch churn is not a menu's, would tell.
+
+The switch for the environment, added with this: `VICTORY_SCRATCH_SPARE_MB` (the bytes of scratch
+chunks kept while no list holds them; unset = the number the machine gives, as before: 128 MiB on a
+PC of 32 GiB or less, 1 GiB with room to spare and `VICTORY_KEEP_FREED` on). Test:
+`host::batch::spare_chunks_are_kept_by_what_the_machine_can_spare`.

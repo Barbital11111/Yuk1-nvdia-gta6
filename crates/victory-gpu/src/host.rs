@@ -2211,6 +2211,48 @@ const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
+/// Chunks made since the start (count, bytes): what the spare list keeps
+/// alive. Run-127 made 4,017 chunks in two minutes of the menu and kept 220
+/// of them alive, and the runtime had 6,087 MB of upload segments committed
+/// for the 857 MB of scratch those chunks hold: a live upload buffer of ours
+/// costs a segment of the runtime's (32 or 64 MiB), whatever its size, so
+/// the count of buffers alive is what the memory audit item 2's write-combined
+/// groups follow, not the count made.
+static MADE_CHUNKS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// The chunks [`take_chunk`] made since the start and their bytes.
+pub(crate) fn chunks_made() -> (u64, u64) {
+    (MADE_CHUNKS[0].load(Ordering::Relaxed), MADE_CHUNKS[1].load(Ordering::Relaxed))
+}
+
+/// `VICTORY_SCRATCH_SPARE_MB`: the bytes of chunks kept while no list holds
+/// them, asked for by hand.
+fn spare_asked() -> Option<u64> {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    })
+}
+
+/// The bytes of chunks kept while no list holds them: the environment's
+/// number first, then what the machine can spare. Kept chunks are upload
+/// buffers and cost the runtime segments (see [`MADE_CHUNKS`]), so a PC of
+/// 32 GiB or less keeps no more of them than it did.
+fn spare_limit(asked: Option<u64>, little_room: bool, keep: bool) -> u64 {
+    if let Some(bytes) = asked {
+        return bytes;
+    }
+    if keep && !little_room {
+        SPARE_KEPT
+    } else {
+        SPARE_MOST
+    }
+}
+
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
 /// is reset or dropped, for the next list. Before, a list kept every chunk
@@ -2272,6 +2314,8 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    MADE_CHUNKS[0].fetch_add(1, Ordering::Relaxed);
+    MADE_CHUNKS[1].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
         buffer,
         data: data as usize,
@@ -2290,11 +2334,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
+                let limit = spare_limit(
+                    spare_asked(),
+                    crate::residency::limited_host_ram(),
+                    keep_freed(),
+                );
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -12349,6 +12393,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn spare_chunks_are_kept_by_what_the_machine_can_spare() {
+        use super::{SPARE_KEPT, SPARE_MOST, spare_limit};
+        // Asked for by hand: that number, whatever the machine says.
+        assert_eq!(spare_limit(Some(64 << 20), true, true), 64 << 20);
+        assert_eq!(spare_limit(Some(0), false, true), 0);
+        // Unasked, unchanged: the small list on a PC of 32 GiB or less, whose
+        // kept chunks would each cost a segment of the runtime's, or with the
+        // keeping turned off.
+        assert_eq!(spare_limit(None, true, true), SPARE_MOST);
+        assert_eq!(spare_limit(None, false, false), SPARE_MOST);
+        // Room to spare and keeping on: the long list.
+        assert_eq!(spare_limit(None, false, true), SPARE_KEPT);
     }
 }
 
