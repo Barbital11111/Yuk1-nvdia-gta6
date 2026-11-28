@@ -19,6 +19,7 @@ param(
     [switch]$ProbeRays,
     [switch]$RayTracing,
     [switch]$Bvh,
+    [switch]$Haze,
     [switch]$NoHaze,
     [double]$Ambient = 0.8,
     [double]$AmbientAir = 1.5,
@@ -163,18 +164,21 @@ if ($ProbeRays -and -not $RayTracing) {
 } elseif (-not $RayTracing) {
     # The estimate of indirect light the stand-in paints where the title's rays
     # found nothing. With the structure builder off every ray misses, so the
-    # estimate is what rooms are lit by — which is why an interior can look like
-    # white haze (the fork this comes from put it as "White, hazy rooms
-    # explained and tamed: the title's ray tracing was running with its
-    # structure builder off, so every ray missed"). `-NoHaze` turns the estimate
-    # off and leaves the title's own (darker) light; `-Ambient`/-AmbientAir tune
-    # it instead.
-    if ($NoHaze) {
-        $set.VICTORY_AMBIENT = '0'
-        $set.VICTORY_AMBIENT_AIR = '0'
-    } else {
+    # estimate is what rooms are lit by: that is the white haze indoors (the
+    # fork this comes from put it as "White, hazy rooms explained and tamed: the
+    # title's ray tracing was running with its structure builder off, so every
+    # ray missed"). Off by default now; `-Haze` turns it on with `-Ambient` /
+    # `-AmbientAir`, and `-NoHaze` keeps the old meaning (it is already off).
+    if ($Haze -and -not $NoHaze) {
         $set.VICTORY_AMBIENT = "$Ambient"
         $set.VICTORY_AMBIENT_AIR = "$AmbientAir"
+    } else {
+        # Unset, not 0: an empty VICTORY_AMBIENT is `Set::Off` (the pass never
+        # runs), where "0" is an estimate of zero that would paint the rooms
+        # black instead of leaving the title's own light. An empty
+        # VICTORY_AMBIENT_AIR is the title's own air.
+        $set.VICTORY_AMBIENT = ''
+        $set.VICTORY_AMBIENT_AIR = ''
     }
 }
 # The title's ray-tracing structure builder (`-Bvh` alone: rays can be traced
