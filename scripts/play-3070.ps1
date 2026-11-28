@@ -18,6 +18,10 @@ param(
     [switch]$NoGpuOnly,
     [switch]$ProbeRays,
     [switch]$RayTracing,
+    [switch]$Bvh,
+    [switch]$NoHaze,
+    [double]$Ambient = 0.8,
+    [double]$AmbientAir = 1.5,
     [switch]$Prewarm,
     [string]$Tag = '',
     [string]$Extra = '',
@@ -157,10 +161,27 @@ if ($ProbeRays -and -not $RayTracing) {
     $set.VICTORY_PROBE_RAYS = '1'
     $set.VICTORY_PLANE_NOW = '1'
 } elseif (-not $RayTracing) {
-    $set.VICTORY_AMBIENT = '0.8'
-    $set.VICTORY_AMBIENT_AIR = '1.5'
+    # The estimate of indirect light the stand-in paints where the title's rays
+    # found nothing. With the structure builder off every ray misses, so the
+    # estimate is what rooms are lit by — which is why an interior can look like
+    # white haze (the fork this comes from put it as "White, hazy rooms
+    # explained and tamed: the title's ray tracing was running with its
+    # structure builder off, so every ray missed"). `-NoHaze` turns the estimate
+    # off and leaves the title's own (darker) light; `-Ambient`/-AmbientAir tune
+    # it instead.
+    if ($NoHaze) {
+        $set.VICTORY_AMBIENT = '0'
+        $set.VICTORY_AMBIENT_AIR = '0'
+    } else {
+        $set.VICTORY_AMBIENT = "$Ambient"
+        $set.VICTORY_AMBIENT_AIR = "$AmbientAir"
+    }
 }
-if ($RayTracing) { $set.VICTORY_BVH_BUILDER = '1' }
+# The title's ray-tracing structure builder (`-Bvh` alone: rays can be traced
+# without turning the rest of the ray path on). Where it is off, thousands of
+# draws a frame are dropped for the missing structure and the picture shows
+# white-outs with black holes.
+if ($RayTracing -or $Bvh) { $set.VICTORY_BVH_BUILDER = '1' }
 
 # The form a console wave64 program is translated to. Unset, cool_fox's forms win where
 # they translate and the exact paired form only takes what nothing else did; the 14
