@@ -1504,6 +1504,29 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Copy only the fields of a placed resource description: the words between
+/// them are padding. Two views of the same texture can pass descriptions that
+/// differ in padding alone (the caller may leave it unwritten), and a view kept
+/// by its whole description then made a second copy of the texture's memory —
+/// the fork this tree takes its visuals from saw it as "confetti on faces":
+/// a key of padding words is a different view of the same texels, uploaded and
+/// laid out again from title memory.
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    let mut fields = [0; 14];
+    // SAFETY: the caller supplies a 56-byte ResourceDesc, possibly unaligned.
+    // Dimension occupies word 0; alignment through flags, words 2..13. Word 1
+    // (the padding after Dimension) and word 13 are not fields.
+    unsafe {
+        fields[0] = src.read_unaligned();
+        fields[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
+    }
+    Some(fields)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1513,7 +1536,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), words(desc)) {
         #[cfg(windows)]
         crate::loadmeter::placed_view(&resource, &desc);
         record(handle, View::Placed(false, resource, desc));
@@ -1526,7 +1549,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), words(desc)) {
         #[cfg(windows)]
         crate::loadmeter::placed_view(&resource, &desc);
         record(handle, View::Placed(true, resource, desc));
@@ -1909,6 +1932,49 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    /// Two views of the same placed texture whose descriptions differ only in
+    /// padding are one view: the padding is not a field, and a view kept by its
+    /// whole description made a second copy of the same texels.
+    #[test]
+    fn placed_views_share_resources_across_description_padding() {
+        if !inline() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slot = [0u64; 4];
+        let handle = slot.as_ptr() as u64;
+        let view_desc: [u32; 16] = std::array::from_fn(|k| 0x2c0d_0000 + k as u32);
+        // Placed in title memory (words 10 and 11 are the address), so the view
+        // is a shape and not a table entry.
+        let mut resource = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0x4940_0000, 0xd, 0, 0];
+        let expected = resource;
+        create_placed_srv(null, &resource, &view_desc, handle);
+        let first = view(handle);
+        assert_eq!(first, Some(View::Placed(false, expected, view_desc)));
+        // The words between the fields differ (1 and 13): the same view.
+        resource[1] = 0xaaaa_aaaa;
+        resource[13] = 0xbbbb_bbbb;
+        create_placed_srv(null, &resource, &view_desc, handle);
+        assert_eq!(view(handle), first, "padding is not a field");
+        // A field does (word 12: depth or array size): another view.
+        resource[12] = 4;
+        create_placed_srv(null, &resource, &view_desc, handle);
+        assert_ne!(view(handle), first, "a field is");
+        // The same fields, unordered: another view.
+        create_placed_uav(null, &expected, &view_desc, handle);
+        assert_eq!(view(handle), Some(View::Placed(true, expected, view_desc)));
+        // And back to the plain srv, padding and all: the same view the plain
+        // one gave, so a caller that leaves the padding unwritten reaches the
+        // same copy of the texels as one that does not.
+        resource[12] = expected[12];
+        create_placed_srv(null, &resource, &view_desc, handle);
+        assert_eq!(
+            view(handle),
+            Some(View::Placed(false, expected, view_desc)),
+            "padding never reaches the view"
+        );
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
@@ -1922,14 +1988,19 @@ mod tests {
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // A placed view keeps the description's fields and drops the two words
+        // between them, which no placed view reads ([`placed_resource_words`]).
+        let mut expected = resource;
+        expected[1] = 0;
+        expected[13] = 0;
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == expected,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == expected).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -1937,18 +2008,18 @@ mod tests {
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(View::Placed(false, expected, desc)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(true, expected, desc)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(false, expected, desc)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
