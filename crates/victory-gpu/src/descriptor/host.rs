@@ -1438,6 +1438,143 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
     }
 }
 
+/// Bound dynamic raw views to their host buffer: a range past the buffer's
+/// end is shortened to the whole dwords that fit, and an unaligned start, or
+/// one with no whole dword left, becomes a null view. `VICTORY_RAW_VIEW_CLAMP=0`
+/// makes the views from the requested range without asking the buffer.
+///
+/// Ported from MystifiedSky/VIctory-NVIDIA-Improved `aec85ef`, itself
+/// fxceless/victory-fork pull request 1266 (lichenlang89, `dd5e8c9e`) through
+/// CuteBooty/victory-8gb. A read past the end of a raw view reaches whatever
+/// the driver placed after the buffer: on this title that shows up as light and
+/// instance data taken as colours (violet patches on a lit floor, streaks on a
+/// white frame).
+fn raw_view_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// FirstElement is a 64-bit dword index. Only NumElements can be shortened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawRange {
+    first: u64,
+    elements: u32,
+}
+
+/// Why a request lost part of its range, for the counters below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// The start is at a position with no complete dword left.
+    Past,
+    /// The buffer width or the 32-bit element count shortened the view.
+    Length,
+    /// The title named less than a dword: one element, as before this guard.
+    Short,
+    /// The start is not on the 16 bytes a raw view needs.
+    Unaligned,
+}
+
+fn raw_range(size: u64, offset: u64, len: u64) -> (Option<RawRange>, Option<Cut>) {
+    let words = size / 4;
+    if !offset.is_multiple_of(16) {
+        return (None, Some(Cut::Unaligned));
+    }
+    let asked = offset / 4;
+    if asked >= words {
+        return (None, Some(Cut::Past));
+    }
+    let avail = words - asked;
+    // A length under a dword made one element before this guard. The floor is
+    // kept because nothing was gathered about why the title would ask for less
+    // than a dword; the buffer's end still caps it.
+    let want = (len / 4).max(1);
+    let elements = want.min(avail).min(u64::from(u32::MAX));
+    let cut = if elements < want {
+        Some(Cut::Length)
+    } else if len < 4 {
+        Some(Cut::Short)
+    } else {
+        None
+    };
+    (Some(RawRange { first: asked, elements: elements as u32 }), cut)
+}
+
+// Since launch, in Cut order: past the end, shortened, sub-dword, unaligned.
+static RAW_SRV_CUTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static RAW_UAV_CUTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn raw_view_counts() -> [[u64; 4]; 2] {
+    [&RAW_SRV_CUTS, &RAW_UAV_CUTS]
+        .map(|cuts| cuts.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+fn raw_view_range(
+    buffer: &ID3D12Resource,
+    offset: u64,
+    len: u64,
+    counts: &[std::sync::atomic::AtomicU64; 4],
+) -> Option<RawRange> {
+    if !raw_view_clamp() {
+        return Some(RawRange {
+            first: offset / 4,
+            elements: (len / 4).clamp(1, u64::from(u32::MAX)) as u32,
+        });
+    }
+    // SAFETY: buffer is a live resource.
+    let size = unsafe { buffer.GetDesc() }.Width;
+    let (range, cut) = raw_range(size, offset, len);
+    if let Some(cut) = cut {
+        counts[cut as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    range
+}
+
+#[cfg(test)]
+mod raw_range_tests {
+    use super::{Cut, raw_range};
+
+    #[test]
+    fn a_range_inside_the_buffer_is_left_alone() {
+        let (range, cut) = raw_range(64, 0, 64);
+        assert_eq!(cut, None);
+        let range = range.expect("a range that fits");
+        assert_eq!((range.first, range.elements), (0, 16));
+    }
+
+    #[test]
+    fn a_range_past_the_end_becomes_a_null_view() {
+        // Nothing of it is left: FirstElement is already past the last dword.
+        let (range, cut) = raw_range(64, 64, 4);
+        assert!(range.is_none());
+        assert_eq!(cut, Some(Cut::Past));
+    }
+
+    #[test]
+    fn a_range_over_the_end_keeps_the_dwords_that_fit() {
+        let (range, cut) = raw_range(64, 48, 64);
+        let range = range.expect("a range that starts inside the buffer");
+        assert_eq!((range.first, range.elements), (12, 4));
+        assert_eq!(cut, Some(Cut::Length));
+    }
+
+    #[test]
+    fn less_than_a_dword_still_reads_one() {
+        let (range, cut) = raw_range(64, 0, 2);
+        let range = range.expect("a range inside the buffer");
+        assert_eq!((range.first, range.elements), (0, 1));
+        assert_eq!(cut, Some(Cut::Short));
+    }
+
+    #[test]
+    fn a_start_off_the_sixteen_bytes_a_raw_view_needs_is_null() {
+        let (range, cut) = raw_range(64, 8, 16);
+        assert!(range.is_none());
+        assert_eq!(cut, Some(Cut::Unaligned));
+    }
+}
+
 /// Buffer views left null because the host would refuse them
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3439,14 +3576,19 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // Shortened to the buffer, or null when nothing of it is left.
+        let Some(range) = raw_view_range(buffer, offset, len, &RAW_SRV_CUTS) else {
+            self.null_raw_at(index);
+            return;
+        };
+        let elements = range.elements;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: offset / 4,
+                    FirstElement: range.first,
                     NumElements: elements,
                     StructureByteStride: 0,
                     Flags: D3D12_BUFFER_SRV_FLAG_RAW,
@@ -3481,13 +3623,18 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // Shortened to the buffer, or null when nothing of it is left.
+        let Some(range) = raw_view_range(buffer, offset, len, &RAW_UAV_CUTS) else {
+            self.null_raw_uav_at(index);
+            return;
+        };
+        let elements = range.elements;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: offset / 4,
+                    FirstElement: range.first,
                     NumElements: elements,
                     StructureByteStride: 0,
                     CounterOffsetInBytes: 0,
