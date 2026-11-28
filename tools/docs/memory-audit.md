@@ -182,3 +182,26 @@ n08/n11, so do NOT bring the cutoff back); fullest heap first with HEAP_PACK (al
 Bigger blocks alone do not help: one live piece pins a bigger block.
 Order: HEAP_PACK=1 now, then a piece-size histogram, then classes + best fit + raw cap, then A only if raw is
 still over budget.
+
+## What now acts by itself (2026-11-29)
+
+The three switches of item 1 and the one of item 6 were in the tree but off, so a run took cool_fox's
+numbers unless the launcher named them. They now decide by the host, and an environment value still wins:
+
+| switch | cool_fox | now, unset |
+| --- | --- | --- |
+| `VICTORY_STAGING_REST_MS` | 2500 | 250 on a PC of 32 GiB or less or under host pressure, 0 while OS commit is critical (`residency::critical_commit`), else 2500 |
+| `VICTORY_STAGING_PACK` | off | on where that pool has little room: fullest block that fits, at most 2 empty blocks kept |
+| `VICTORY_STAGING_SPARE_BLOCKS` | as many as texture blocks (up to 4 GiB) | 8 blocks (512 MiB) where that pool has little room |
+| `VICTORY_SEND_SPARE_MB` | 768 (256 on the card) | 128 where the host has little room |
+
+"Little room" is `pool::room_wanted`, that is `residency::limited_host_ram` (32 GiB of physical memory or
+less) or `residency::pressured`. The rest is read again on every take of a staging piece, so the number
+follows the host while the title runs; each change writes one line. The meters of item 1 already read back
+this state in `copystat.rs` ("memory, staging blocks: ... rest ... ms, packed: ..."), which a build with
+`--features diagnostics` prints every 5 s ¡ª a plain release build does not.
+
+Tests: `pool::tests::a_pc_with_little_room_rests_staging_pieces_less_and_packs_them` and
+`host::send::tests::a_pc_with_little_room_keeps_one_submission_of_send_memory_spare` read the choices
+without the environment; `pool::tests::a_shorter_rest_and_packing_let_a_staging_block_empty` holds the
+behaviour of the shorter rest and the pack order in the pool itself.

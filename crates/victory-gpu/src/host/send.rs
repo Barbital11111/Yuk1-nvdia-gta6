@@ -152,20 +152,34 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 ///
 /// (Fox F, memory audit item 2) `VICTORY_SEND_SPARE_MB=<n>`: at most n MiB
-/// kept (unset: 768 MiB, 256 with [`on_card`], as cool_fox; sized for a big
-/// PC). A/B candidate on a 32 GB PC: 128 (a submission sends 73-93 MB a frame
-/// at most, run card-3: what is kept covers one; a bigger send makes its
-/// buffer anew, an upload buffer of 8-128 MiB).
+/// kept (unset: 128 MiB on a PC with 32 GiB or less or under host pressure,
+/// else 768 MiB, 256 with [`on_card`], as cool_fox; sized for a big PC). A
+/// submission sends 73-93 MB a frame at most (run card-3): what is kept
+/// covers one; a bigger send makes its buffer anew, an upload buffer of
+/// 8-128 MiB. The audit ranked this sixth: up to 0.6 GB of the PC's memory.
 fn kept() -> u64 {
-    static MOST: OnceLock<Option<u64>> = OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         let mb = std::env::var("VICTORY_SEND_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         if let Some(mb) = mb {
             tracing::info!(mb, "send buffers: at most {mb} MiB kept spare (VICTORY_SEND_SPARE_MB)");
         }
         mb.map(|mb| mb << 20)
     });
-    most.unwrap_or(if on_card() { 256 << 20 } else { 768 << 20 })
+    let little_room = crate::residency::limited_host_ram() || crate::residency::pressured();
+    asked.unwrap_or(kept_for(on_card(), little_room))
+}
+
+/// [`kept`] as a choice, so it can be read and tested without the
+/// environment and the host's memory.
+fn kept_for(on_card: bool, little_room: bool) -> u64 {
+    if little_room {
+        128 << 20
+    } else if on_card {
+        256 << 20
+    } else {
+        768 << 20
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -374,5 +388,19 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pc_with_little_room_keeps_one_submission_of_send_memory_spare() {
+        // 128 MiB where the PC has little room, else cool_fox's numbers.
+        assert_eq!(kept_for(false, true), 128 << 20);
+        assert_eq!(kept_for(true, true), 128 << 20);
+        assert_eq!(kept_for(false, false), 768 << 20);
+        assert_eq!(kept_for(true, false), 256 << 20);
     }
 }
