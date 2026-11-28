@@ -110,32 +110,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-/// Whether this PC has little host memory: 32 GiB or less, or the host under
-/// pressure now ([`crate::residency`]). Staging blocks are the PC's own
-/// memory, not the card's, so the device-loss guard of
-/// [`crate::host::keep_freed`] is about texture blocks and says nothing about
-/// them; run-101 held 2,560 MB of staging blocks at 37 GB private on a 32 GB
-/// PC. (Fox F, memory audit items 1: the three switches of this pool that
-/// decide how much of the PC's memory staging blocks take are set by this.)
-fn room_wanted() -> bool {
-    crate::residency::limited_host_ram() || crate::residency::pressured()
-}
-
 /// (Fox port C) The most empty blocks of staging buffers kept while the PC
-/// has room (`VICTORY_STAGING_SPARE_BLOCKS`; unset: [`STAGING_KEPT`] = 512
-/// MiB where the PC has little room ([`room_wanted`]), else as many as
-/// texture blocks, [`SPARE_KEPT`] = 4 GiB, cool_fox's behaviour).
+/// has room (`VICTORY_STAGING_SPARE_BLOCKS`; unset: as many as texture
+/// blocks, [`SPARE_KEPT`] = 4 GiB of the PC's memory below 85 % of the card,
+/// cool_fox's behaviour). Staging blocks are the PC's own memory, not the
+/// card's, so the device-loss guard of [`crate::host::keep_freed`] is about
+/// texture blocks; run-101 held 2,560 MB of staging blocks at 37 GB private
+/// on a 32 GB PC. A/B candidate: 8 (`STAGING_KEPT`, 512 MiB).
 fn staging_spares() -> Option<usize> {
-    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let asked =
-        *ASKED.get_or_init(|| std::env::var("VICTORY_STAGING_SPARE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()));
-    staging_spares_for(asked, room_wanted())
-}
-
-/// [`staging_spares`] as a choice, so it can be read and tested without the
-/// environment.
-fn staging_spares_for(asked: Option<usize>, little_room: bool) -> Option<usize> {
-    asked.or_else(|| little_room.then_some(STAGING_KEPT))
+    static MOST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_STAGING_SPARE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()))
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -150,83 +134,36 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
 
-/// (Fox F, memory audit item 1) The short rest a piece of a staging block
-/// takes where the PC has little room ([`room_wanted`]). A staging piece
-/// comes back only when the last host list that recorded its copy is reset,
-/// and a list is reset only after every submission of it has run
-/// ([`crate::list`], `host::HostList::reset`): the card is done reading it
-/// then, so the rest is a second guard only. At 130-890 MB/s of uploads,
-/// 2.5 s of rest held 0.7-3.4 GB of staging blocks for 60-240 MB live
-/// (run-121).
-const SHORT_REST: u64 = 250;
-
-/// (`VICTORY_STAGING_REST_MS`) The rest the environment asks for, if any.
-fn staging_rest_asked() -> Option<u64> {
-    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("VICTORY_STAGING_REST_MS").ok().and_then(|v| v.trim().parse().ok()))
-}
-
 /// (Fox F, memory audit item 1) Milliseconds until a piece of a staging block
-/// given back is used again: the environment's number if it gives one; else
-/// none while OS commit is critical, [`SHORT_REST`] where the PC has little
-/// room ([`room_wanted`]), else [`REST`] as cool_fox. Each change is said
-/// once, since this is the number the audit asked to watch.
+/// given back is used again (`VICTORY_STAGING_REST_MS`; unset: [`REST`], as
+/// cool_fox). A staging piece comes back only when the last host list that
+/// recorded its copy is reset, and a list is reset only after every
+/// submission of it has run ([`crate::list`], `host::HostList::reset`): the
+/// card is done reading it then, so the rest is a second guard only. At
+/// 130-890 MB/s of uploads, 2.5 s of rest held 0.7-3.4 GB of staging blocks
+/// for 60-240 MB live (run-121). A/B candidates: 250, 0. Risk: wrong texels if
+/// some path drops a staging buffer before its copy ran (none known).
+/// Staging blocks are upload heaps in the PC's memory: no texture lies in
+/// them, so the device-loss guard of [`ahead`] is not about them.
 fn staging_rest() -> u64 {
-    let asked = staging_rest_asked();
-    let critical = crate::residency::critical_commit();
-    let little_room = room_wanted();
-    let ms = staging_rest_for(asked, critical, little_room);
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    if LAST.swap(ms, Ordering::Relaxed) != ms {
-        tracing::info!(
-            ms,
-            asked_by_environment = asked.is_some(),
-            critical_commit = critical,
-            little_room,
-            "staging pieces rest {ms} ms before they are used again (VICTORY_STAGING_REST_MS; cool_fox: {REST})"
-        );
-    }
-    ms
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_STAGING_REST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(REST);
+        if ms != REST {
+            tracing::info!(ms, "staging pieces rest {ms} ms before they are used again (VICTORY_STAGING_REST_MS; default {REST})");
+        }
+        ms
+    })
 }
 
-/// [`staging_rest`] as a choice, so it can be read and tested without the
-/// environment and the host's memory.
-fn staging_rest_for(asked: Option<u64>, critical: bool, little_room: bool) -> u64 {
-    match asked {
-        Some(ms) => ms,
-        None if critical => 0,
-        None if little_room => SHORT_REST,
-        None => REST,
-    }
-}
-
-/// (Fox F, memory audit item 1) `VICTORY_STAGING_PACK=1`: a staging piece
-/// goes into the fullest block it fits (as `VICTORY_HEAP_PACK` for textures),
-/// and at most [`STAGING_PACKED_KEPT`] empty staging blocks stay, so blocks
-/// empty and go. Environment: `1` on, `0` off; unset: on where the PC has
-/// little room ([`room_wanted`]), else cool_fox: first block with room, up
-/// to [`STAGING_KEPT`] empty blocks.
+/// (Fox F, memory audit item 1) `VICTORY_STAGING_PACK=1`: a staging piece goes
+/// into the fullest block it fits (as `VICTORY_HEAP_PACK` for textures), and
+/// at most [`STAGING_PACKED_KEPT`] empty staging blocks stay, so blocks
+/// empty and go. Default off = cool_fox: first block with room, up to
+/// [`STAGING_KEPT`] empty blocks.
 fn staging_pack() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_STAGING_PACK").ok().map(|v| v.trim() == "1"));
-    let little_room = room_wanted();
-    let on = staging_pack_for(asked, little_room);
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    if LAST.swap(u64::from(on), Ordering::Relaxed) != u64::from(on) {
-        tracing::info!(
-            packed = on,
-            asked_by_environment = asked.is_some(),
-            little_room,
-            "staging pieces go into the fullest block that fits, at most {STAGING_PACKED_KEPT} empty blocks stay (VICTORY_STAGING_PACK)"
-        );
-    }
-    on
-}
-
-/// [`staging_pack`] as a choice, so it can be read and tested without the
-/// environment and the host's memory.
-fn staging_pack_for(asked: Option<bool>, little_room: bool) -> bool {
-    asked.unwrap_or(little_room)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STAGING_PACK").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Empty staging blocks kept with [`staging_pack`] (128 MiB).
@@ -917,10 +854,6 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let mut pool = lock(&STAGING);
-    // (Fox F, memory audit item 1) The rest is read on every take, so the
-    // number follows the host's memory while the title runs; the pack order
-    // and the two blocks kept stay once they are on, which only ever makes
-    // the pool give memory back sooner.
     pool.rest = staging_rest();
     if staging_pack() {
         pool.pack = true;
@@ -2021,24 +1954,6 @@ mod tests {
         pool.rested(750);
         assert_eq!(pool.blocks(), 1);
         assert_eq!(pool.given_back, 1);
-    }
-
-    #[test]
-    fn a_pc_with_little_room_rests_staging_pieces_less_and_packs_them() {
-        // The environment is obeyed whatever the host's memory.
-        assert_eq!(staging_rest_for(Some(900), true, false), 900);
-        assert_eq!(staging_rest_for(Some(900), false, true), 900);
-        assert!(!staging_pack_for(Some(false), true));
-        assert_eq!(staging_spares_for(Some(3), true), Some(3));
-        // Critical commit gives a piece back at once, little room after
-        // 250 ms, and a PC with room as cool_fox did.
-        assert_eq!(staging_rest_for(None, true, true), 0);
-        assert_eq!(staging_rest_for(None, false, true), SHORT_REST);
-        assert_eq!(staging_rest_for(None, false, false), REST);
-        assert!(staging_pack_for(None, true));
-        assert!(!staging_pack_for(None, false));
-        assert_eq!(staging_spares_for(None, true), Some(STAGING_KEPT));
-        assert_eq!(staging_spares_for(None, false), None);
     }
 
     #[test]

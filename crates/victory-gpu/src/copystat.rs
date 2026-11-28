@@ -379,23 +379,6 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// Our own big blocks whose address lies in the allocation `[base, base +
-/// len)`, one entry of their bytes per block: the address-space walk asks
-/// this which of its nameless allocations are the Rust heap's (memory audit
-/// item 2: 40 allocations of 32 MB and 4 of 1,024 MB had no owner).
-fn big_in(base: usize, len: usize) -> Vec<u64> {
-    let end = base.saturating_add(len);
-    BIG_AT
-        .iter()
-        .zip(&BIG_BYTES)
-        .filter_map(|(place, bytes)| {
-            let at = place.load(Relaxed);
-            (at != 0 && at >= base && at < end).then(|| bytes.load(Relaxed))
-        })
-        .filter(|bytes| *bytes != 0)
-        .collect()
-}
-
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
@@ -510,21 +493,6 @@ mod own_tests {
         assert!(owned(7) >= 1);
         drop(block);
         assert!(owned(7) < u64::MAX / 2, "no count below zero");
-    }
-
-    /// The walk finds our big block by the allocation that holds its
-    /// address, and only there (memory audit item 2).
-    #[test]
-    fn a_big_block_is_found_by_the_allocation_that_holds_it() {
-        // A size no other test allocates, so a parallel one cannot answer.
-        let size = (40usize << 20) + 13312;
-        let block = vec![0u8; size];
-        let at = block.as_ptr() as usize;
-        let mine = size as u64;
-        assert!(super::big_in(at & !0xfff, size + 0x2000).contains(&mine), "found where it lies");
-        assert!(!super::big_in(at + (1 << 40), size).contains(&mine), "not an allocation far away");
-        drop(block);
-        assert!(!super::big_in(at & !0xfff, size + 0x2000).contains(&mine), "gone with the block");
     }
 }
 
@@ -737,8 +705,6 @@ fn log_memory_map() {
         bytes: u64,
         first: usize,
         ours: Vec<(String, u64)>,
-        /// Our own big blocks in the group's allocations, by size: count.
-        blocks: Vec<(u64, u64)>,
     }
     let holders = crate::holders::on();
     let mut groups: HashMap<(usize, usize), Group> = HashMap::new();
@@ -756,52 +722,20 @@ fn log_memory_map() {
                 }
             }
         }
-        // (Fox F, memory audit item 2) The Rust heap's own blocks: their
-        // address says which allocation of the walk holds them, so a group
-        // of 32 MB allocations is named even when no buffer is mapped in it.
-        for bytes in big_in(*base, size) {
-            match group.blocks.iter_mut().find(|(b, _)| *b == bytes) {
-                Some(e) => e.1 += 1,
-                None => group.blocks.push((bytes, 1)),
-            }
-        }
     }
     let mut groups: Vec<((usize, usize), Group)> = groups.into_iter().collect();
     groups.sort_by_key(|g| std::cmp::Reverse(g.1.bytes));
-    let blocks_text = |g: &Group| -> Vec<String> {
-        g.blocks
-            .iter()
-            .map(|(b, n)| {
-                if *n == 1 {
-                    format!("a Rust block of {:.2} MB", *b as f64 / (1 << 20) as f64)
-                } else {
-                    format!("{n} Rust blocks of {:.2} MB", *b as f64 / (1 << 20) as f64)
-                }
-            })
-            .collect()
-    };
     let biggest: Vec<String> = groups
         .iter()
         .take(20)
         .map(|((k, size), g)| {
-            // (Fox F, memory audit item 2) What of ours lies in the group's
-            // allocations: the buffers we map there, then the Rust heap's
-            // blocks by their address. A group with neither is the driver's
-            // or the system's (their heaps hold our card resources, which the
-            // walk cannot reach by address).
-            let mut says: Vec<String> = Vec::new();
-            if holders {
-                for (n, b) in &g.ours {
-                    says.push(format!("{n} {} MB", b >> 20));
-                }
-            }
-            says.extend(blocks_text(g));
-            let named = if !holders && says.is_empty() {
+            let named = if !holders {
                 String::new()
-            } else if says.is_empty() {
+            } else if g.ours.is_empty() {
                 format!(" [first at {:#x}; none of ours mapped there]", g.first)
             } else {
-                format!(" [first at {:#x}; ours: {}]", g.first, says.join(", "))
+                let ours: Vec<String> = g.ours.iter().map(|(n, b)| format!("{n} {} MB", b >> 20)).collect();
+                format!(" [first at {:#x}; ours: {}]", g.first, ours.join(", "))
             };
             format!(
                 "{} of {:.2} MB{}: {} MB{named}",
@@ -817,38 +751,6 @@ fn log_memory_map() {
         biggest.len(),
         groups.len(),
         biggest.join("; ")
-    );
-    // What of the groups is named now: the buffers we map and the Rust heap's
-    // blocks by address. The rest is the driver's and the system's, and this
-    // line is the number the audit's item 2 counts (6.2 GB in run-118).
-    let (mut named_bytes, mut named_n, mut rest_bytes, mut rest_n) = (0u64, 0u64, 0u64, 0u64);
-    let mut rest: Vec<String> = Vec::new();
-    for ((k, size), g) in &groups {
-        let ours = !g.ours.is_empty() || !g.blocks.is_empty();
-        if ours {
-            named_bytes += g.bytes;
-            named_n += g.n;
-        } else {
-            rest_bytes += g.bytes;
-            rest_n += g.n;
-            if *size >= 1 << 20 && rest.len() < 12 {
-                rest.push(format!(
-                    "{} of {:.2} MB{}",
-                    g.n,
-                    *size as f64 / (1 << 20) as f64,
-                    if *k == 5 { " write-combined" } else { "" }
-                ));
-            }
-        }
-    }
-    tracing::info!(
-        "memory map, the groups of 1 MB and more: {} MB in {} allocations named (ours), {} MB in {} \
-         allocations with no name (the driver's or the system's): {}",
-        named_bytes >> 20,
-        named_n,
-        rest_bytes >> 20,
-        rest_n,
-        if rest.is_empty() { "none".to_string() } else { rest.join("; ") }
     );
     if holders {
         let kinds: Vec<String> =
@@ -1053,10 +955,8 @@ fn log_memory() {
     let window = crate::shadow::window_use();
     let views = crate::descriptor::views_kept();
     let own: Vec<u64> = (0..8).map(owned).collect();
-    let (chunks_made, chunk_bytes_made) = crate::host::chunks_made();
-    let (heaps_made, heap_bytes_made) = crate::host::heaps_made();
     tracing::info!(
-        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB cut from {} heaps {:.0} MB ({} of them cut          from memory a list had before); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {}); scratch          chunks made since the start: {} in {:.0} MB, heaps made: {} in {:.0} MB",
+        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
         alive[0],
         alive[1],
         mb(alive[2]),
@@ -1087,11 +987,8 @@ fn log_memory() {
         own[6],
         mb(own[3]),
         own[7],
-        chunks_made,
-        mb(chunk_bytes_made),
-        heaps_made,
-        mb(heap_bytes_made),
-    );    // Round 2: what the view table still holds and what goes around it,
+    );
+    // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
     let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();

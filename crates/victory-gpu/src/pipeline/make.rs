@@ -1,4 +1,4 @@
-//! Host pipelines are made by workers, not by the title thread that first
+﻿//! Host pipelines are made by workers, not by the title thread that first
 //! records a draw with them. Translating a shader and the host driver's
 //! compile take from milliseconds to seconds each (structurisation of the
 //! biggest compute programs ~0.4 s, some driver compiles 3.4 s), and
@@ -101,9 +101,37 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// The title's water light: two programs written for 64-lane waves, whose
+/// waves' tiles once came out dark on a host of 32 lanes — whole tiles of the
+/// sea around boats, along shores and under bridges (#739). They are left out
+/// there: the water then has no light of its own depth (darker, bluer) and no
+/// blocks; `VICTORY_WATER_LIGHT=1` runs them as before. (The same two programs
+/// and form are named in fxceless/victory-fork's README of 2026-11-27 and in
+/// the NVIDIA fork that ran this by default.)
+const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
+
+/// Whether the water's tiled light is left out: it is, unless
+/// `VICTORY_WATER_LIGHT=1`, on a host whose widest wave is 32 lanes.
+fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
+        && victory_shader::emit::host_settings()[0] == 32
+        && shaders.iter().any(|s| water_light_hash(&s.hash))
+}
+
+/// Whether `hash` is one of the water's tiled light programs.
+fn water_light_hash(hash: &str) -> bool {
+    WATER_LIGHT.contains(&hash)
+}
+
 fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
+    if water_light_left_out(shaders) {
+        return Some(
+            "the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out",
+        );
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -932,6 +960,14 @@ mod tests {
             Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
         );
         assert_eq!(program_name(b"nothing here"), None);
+    }
+
+    /// The water's tiled light is named by hash: the two programs whose 64-lane`n    /// waves left whole tiles of the sea dark on a 32-lane host (#739).
+    #[test]
+    fn water_light_is_recognised_by_its_hash() {
+        assert!(water_light_hash("5dc3b25986622949"));
+        assert!(water_light_hash("6f225b641c5b0708"));
+        assert!(!water_light_hash("02384a60fda6f2d0"));
     }
 
     #[test]

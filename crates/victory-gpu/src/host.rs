@@ -441,9 +441,9 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    // Heaps of scratch memory no list is cutting from go back to the system,
-    // all of them while host memory is pressured, else past the one kept.
-    trim_spare_chunks();
+    if crate::residency::pressured() {
+        trim_spare_chunks();
+    }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -802,11 +802,11 @@ pub(crate) static MADE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::
 /// What of that is alive now, for the memory line (`MADE` counts what was
 /// ever made: 42,607 upload buffers, 77.9 GB, in five minutes of run 60,
 /// and nothing said how many were alive): host lists; the lists' scratch
-/// chunks and their bytes; the heaps those chunks are cut from
-/// ([`HEAPS`]) and their bytes, which is what the runtime's upload segments
-/// follow; chunks cut from memory a list had before, since the start; and
-/// the lists' other upload buffers (texture data copied from buffers, a
-/// movie plane) and their bytes.
+/// chunks and their bytes; of those, the chunks no list holds (kept for the
+/// next list, [`Spare`]) and their bytes; chunks taken from those kept
+/// instead of made, since the start; and the lists' other upload buffers
+/// (texture data copied from buffers, scratch too big for a chunk) and
+/// their bytes.
 pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// About host lists, for the memory line: lists made by the host since the
@@ -2172,34 +2172,22 @@ impl Drop for Counted {
     }
 }
 
-/// A chunk of upload memory for lists' scratch data: the buffer it lies in
-/// (a heap's, see [`HEAPS`]), the mapping there, and the piece it holds.
+/// A chunk of upload memory for lists' scratch data: the buffer, its
+/// mapping.
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
-    piece: Piece,
-}
-
-/// Where a chunk lies in its heap.
-struct Piece {
-    /// The heap's ([`Heap::id`]): heaps come and go, their ids do not come
-    /// back.
-    heap: u64,
-    /// The bytes from the heap's start.
-    at: u64,
-    /// The bytes the chunk holds (a multiple of [`PIECE_ALIGN`]).
-    len: u64,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
 // written only by the list that holds the chunk.
 unsafe impl Send for Chunk {}
 
-/// Upload chunks handed out front to back: the chunks, the one in use and
-/// the bytes used in it.
+/// Upload chunks handed out front to back: the chunks (each with its
+/// bytes), the one in use and the bytes used in it.
 #[derive(Default)]
 struct Scratch {
-    chunks: Vec<Chunk>,
+    chunks: Vec<(Chunk, u64)>,
     current: usize,
     used: u64,
 }
@@ -2218,67 +2206,10 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The bytes of one heap the chunks are cut from: one upload buffer of ours,
-/// and one segment of the runtime's for it. A live upload buffer of ours
-/// costs such a segment whatever its size (see [`MADE_CHUNKS`]), so a heap
-/// stands for a list's chunks, and their many small buffers, at the price of
-/// one.
-const SCRATCH_HEAP: u64 = 32 << 20;
-/// The bytes a piece of a heap is cut at: scratch memory is 256-byte aligned.
-const PIECE_ALIGN: u64 = 256;
-/// The heaps kept while no list holds a piece of them.
-const IDLE_HEAPS: usize = 1;
-
-/// Chunks made since the start (count, bytes): what the lists cut from the
-/// heaps, and the count the memory audit's second item follows. Run-127 made
-/// 4,017 chunks of its own in two minutes of the menu and kept 220 of them
-/// alive, and the runtime had 6,087 MB of upload segments committed for the
-/// 857 MB of scratch those chunks hold: a live upload buffer of ours costs a
-/// segment of the runtime's (32 or 64 MiB), whatever its size, so the count
-/// of buffers alive is what those write-combined groups follow, not the count
-/// made. Hence the heaps below: one buffer stands for many chunks.
-static MADE_CHUNKS: [std::sync::atomic::AtomicU64; 2] =
-    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
-
-/// The chunks [`take_chunk`] made since the start and their bytes.
-pub(crate) fn chunks_made() -> (u64, u64) {
-    (MADE_CHUNKS[0].load(Ordering::Relaxed), MADE_CHUNKS[1].load(Ordering::Relaxed))
-}
-
-/// The heaps made since the start (count, bytes): the buffers alive, which
-/// is what the runtime's upload segments follow.
-static MADE_HEAPS: [std::sync::atomic::AtomicU64; 2] =
-    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
-
-/// The heaps made since the start and their bytes.
-pub(crate) fn heaps_made() -> (u64, u64) {
-    (MADE_HEAPS[0].load(Ordering::Relaxed), MADE_HEAPS[1].load(Ordering::Relaxed))
-}
-
-/// `VICTORY_SCRATCH_SPARE_MB`: the bytes of heaps kept while nothing is cut
-/// from them, asked for by hand.
-fn idle_asked() -> Option<u64> {
-    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        std::env::var("VICTORY_SCRATCH_SPARE_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|mb| mb << 20)
-    })
-}
-
-/// The bytes of heaps kept while nothing is cut from them: the environment's
-/// number first, then what the machine can spare. A kept heap is an upload
-/// buffer and costs the runtime a segment (see [`MADE_CHUNKS`]): one is kept
-/// so that the next list after a quiet moment does not have to make one, and
-/// a PC of 32 GiB or less keeps none.
-fn idle_limit(asked: Option<u64>, little_room: bool) -> u64 {
-    match asked {
-        Some(bytes) => bytes,
-        None if little_room => 0,
-        None => (IDLE_HEAPS as u64) * SCRATCH_HEAP,
-    }
-}
+/// The most bytes of chunks kept while no list holds them.
+const SPARE_MOST: u64 = 128 << 20;
+/// The same with [`keep_freed`].
+const SPARE_KEPT: u64 = 1 << 30;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2293,204 +2224,114 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
-/// The bytes of one heap: cut from its top, given back into its free list.
-#[derive(Default)]
-struct Space {
-    /// The bytes cut from its top so far.
-    top: u64,
-    /// The bytes lists hold now.
-    used: u64,
-    /// The pieces nothing holds any more, by offset, joined with what lies
-    /// next to them.
-    free: Vec<(u64, u64)>,
+/// Things of some sizes that nothing holds now, kept for whoever next asks
+/// for one of the same size.
+struct Spare<T> {
+    kept: Vec<(T, u64)>,
+    bytes: u64,
 }
 
-impl Space {
-    /// `len` bytes (a multiple of [`PIECE_ALIGN`]): from a freed piece that is
-    /// big enough first, else from the top. `None` if neither has room.
-    fn take(&mut self, len: u64) -> Option<u64> {
-        // The smallest piece that fits, so that a big freed piece stays whole
-        // for a 4 MiB chunk.
-        let best = self
-            .free
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, n))| *n >= len)
-            .min_by_key(|(_, (_, n))| *n)
-            .map(|(i, (at, n))| (i, *at, *n));
-        if let Some((i, at, n)) = best {
-            if n == len {
-                self.free.remove(i);
-            } else {
-                self.free[i] = (at + len, n - len);
-            }
-            self.used += len;
-            return Some(at);
-        }
-        if self.top + len > SCRATCH_HEAP {
-            return None;
-        }
-        let at = self.top;
-        self.top += len;
-        self.used += len;
-        Some(at)
+impl<T> Spare<T> {
+    const fn new() -> Self {
+        Spare { kept: Vec::new(), bytes: 0 }
     }
 
-    /// `len` bytes at `at` are free: joined with the pieces next to it, and
-    /// the top brought back down when the bytes it gave up were its last.
-    fn give(&mut self, at: u64, len: u64) {
-        self.used = self.used.saturating_sub(len);
-        let i = self.free.partition_point(|(other, _)| *other < at);
-        self.free.insert(i, (at, len));
-        while i + 1 < self.free.len() && self.free[i].0 + self.free[i].1 == self.free[i + 1].0 {
-            let (_, n) = self.free.remove(i + 1);
-            self.free[i].1 += n;
+    /// A kept thing of `size` bytes, the one given last.
+    fn take(&mut self, size: u64) -> Option<T> {
+        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        self.bytes -= size;
+        Some(self.kept.remove(at).0)
+    }
+
+    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
+    /// `most`: then it comes back.
+    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+        if self.bytes + size > most {
+            return Some(thing);
         }
-        if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == self.free[i].0 {
-            let (_, n) = self.free.remove(i);
-            self.free[i - 1].1 += n;
-        }
-        if let Some((last, n)) = self.free.last().copied()
-            && last + n == self.top
-        {
-            self.free.pop();
-            self.top = last;
-        }
+        self.bytes += size;
+        self.kept.push((thing, size));
+        None
     }
 }
 
-/// One heap: its buffer, the mapping, and the bytes cut from it. Heaps are
-/// how the lists' scratch memory costs a few upload buffers instead of one
-/// each (see [`MADE_CHUNKS`]): a heap of [`SCRATCH_HEAP`] bytes carries a
-/// list's 256 KiB and 4 MiB chunks alike, and a chunk that ends goes back
-/// into it for the next list, not to the system.
-struct Heap {
-    /// Names the heap for the pieces cut from it. Heaps come and go; the ids
-    /// do not come back.
-    id: u64,
-    buffer: ID3D12Resource,
-    /// The heap's mapping.
-    data: usize,
-    space: Space,
-}
+/// Scratch chunks no list holds.
+static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-// SAFETY: a D3D12 resource (free-threaded) and its persistent mapping, cut
-// under the lock of [`HEAPS`] and written only by the lists that hold the
-// pieces.
-unsafe impl Send for Heap {}
-
-/// The heaps the chunks are cut from.
-static HEAPS: Mutex<Vec<Heap>> = Mutex::new(Vec::new());
-/// Names the next heap made.
-static NEXT_HEAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// The chunk `len` bytes at `at` of `heap` is.
-fn piece_of(heap: &Heap, at: u64, len: u64) -> Chunk {
-    Chunk {
-        buffer: heap.buffer.clone(),
-        data: heap.data + at as usize,
-        piece: Piece { heap: heap.id, at, len },
-    }
-}
-
-/// `len` bytes of heap memory for a chunk: cut from a heap that has room, or
-/// from a heap made for it.
-fn carve(host: &Host, len: u64) -> Option<Chunk> {
-    let len = len.max(PIECE_ALIGN).next_multiple_of(PIECE_ALIGN);
+/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    if scratch_pool()
+        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
-        let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-        for heap in heaps.iter_mut() {
-            if let Some(at) = heap.space.take(len) {
-                // A piece cut from memory a list had before: the heaps are doing
-                // what they were made for.
-                ALIVE[5].fetch_add(1, Ordering::Relaxed);
-                return Some(piece_of(heap, at, len));
-            }
-        }
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+        ALIVE[5].fetch_add(1, Ordering::Relaxed);
+        return Some(chunk);
     }
-    // None has room: one more heap, one more segment of the runtime's. It is
-    // made before the heaps are locked again, and not under their lock: a
-    // segment comes from the device, which names what it maps and asks the
-    // runtime for memory, and a thread holding that bookkeeping and then
-    // asking for a chunk would wait on the lock this one holds forever. Two
-    // threads can make a heap each here; the one that finds room in the other
-    // gives its own to the heaps as well, and that costs a segment, not a
-    // stall.
-    let (buffer, data) = host.upload_buffer(SCRATCH_HEAP)?;
-    name(&buffer, || "a heap of list scratch".into());
-    let mut heap = Heap {
-        id: NEXT_HEAP.fetch_add(1, Ordering::Relaxed),
+    let (buffer, data) = host.upload_buffer(size)?;
+    name(&buffer, || "list scratch".into());
+    ALIVE[1].fetch_add(1, Ordering::Relaxed);
+    ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    Some(Chunk {
         buffer,
         data: data as usize,
-        space: Space::default(),
-    };
-    let at = heap.space.take(len)?;
-    let chunk = piece_of(&heap, at, len);
-    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    heaps.push(heap);
-    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-    ALIVE[4].fetch_add(SCRATCH_HEAP, Ordering::Relaxed);
-    MADE_HEAPS[0].fetch_add(1, Ordering::Relaxed);
-    MADE_HEAPS[1].fetch_add(SCRATCH_HEAP, Ordering::Relaxed);
-    Some(chunk)
+    })
 }
 
-/// A scratch chunk of `size` bytes, cut from a heap ([`carve`]).
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    let chunk = carve(host, size)?;
-    ALIVE[1].fetch_add(1, Ordering::Relaxed);
-    ALIVE[2].fetch_add(chunk.piece.len, Ordering::Relaxed);
-    MADE_CHUNKS[0].fetch_add(1, Ordering::Relaxed);
-    MADE_CHUNKS[1].fetch_add(size, Ordering::Relaxed);
-    Some(chunk)
-}
-
-/// A list is done with `chunks` (it was reset after its submissions ran, or
-/// dropped): they go back into their heaps for the next list.
-fn give_chunks(chunks: Vec<Chunk>) {
+/// A list is done with `chunks` (it was reset after its submissions ran,
+/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
+/// without the pool.
+fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
-    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    for chunk in chunks {
-        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[2].fetch_sub(chunk.piece.len, Ordering::Relaxed);
-        // A heap is only dropped while nothing is cut from it, so it is here.
-        if let Some(heap) = heaps.iter_mut().find(|heap| heap.id == chunk.piece.heap) {
-            heap.space.give(chunk.piece.at, chunk.piece.len);
-        }
-    }
-}
-
-/// Drops the heaps nothing is cut from, past the bytes kept for the next
-/// list ([`idle_limit`]): all of them while host memory is pressured.
-fn trim_spare_chunks() {
-    let limit = idle_limit(idle_asked(), crate::residency::limited_host_ram() || crate::residency::pressured());
-    let freed: Vec<Heap> = {
-        let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut idle: Vec<usize> = heaps.iter().enumerate().filter(|(_, h)| h.space.used == 0).map(|(i, _)| i).collect();
-        let mut bytes = idle.len() as u64 * SCRATCH_HEAP;
-        let mut freed = Vec::new();
-        while bytes > limit && !idle.is_empty() {
-            // The oldest idle heap: its freed memory is the most broken up.
-            let i = idle.remove(0);
-            freed.push(heaps.remove(i));
-            bytes -= SCRATCH_HEAP;
-            for j in idle.iter_mut() {
-                if *j > i {
-                    *j -= 1;
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in chunks {
+            let back = if scratch_pool() {
+                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                    SPARE_KEPT
+                } else {
+                    SPARE_MOST
+                };
+                spare.give(chunk, size, limit)
+            } else {
+                Some(chunk)
+            };
+            match back {
+                None => {
+                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
+                }
+                Some(chunk) => {
+                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                    freed.push(chunk);
                 }
             }
         }
-        freed
-    };
-    if freed.is_empty() {
-        return;
     }
+    // Freed outside the lock.
+    drop(freed);
+}
+
+/// Drops spare scratch chunks kept idle when host memory is pressured.
+fn trim_spare_chunks() {
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            return;
+        }
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
     let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(count * SCRATCH_HEAP, Ordering::Relaxed);
-    // Freed past the lock: the runtime's segments go back with them.
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
 }
 
@@ -2768,6 +2609,8 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    /// Standalone upload footprints kept through this list's fence (movie planes).
+    plane_uploads: Vec<(Chunk, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2835,6 +2678,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        give_chunks(std::mem::take(&mut self.plane_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -7795,7 +7639,7 @@ impl HostList {
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].piece.len {
+        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
@@ -7805,10 +7649,10 @@ impl HostList {
                 SCRATCH_CHUNK
             };
             let chunk = take_chunk(host, size)?;
-            s.chunks.push(chunk);
+            s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, buffer) = (s.chunks[s.current].data, s.chunks[s.current].buffer.clone());
+        let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
         let at = s.used;
         s.used += len;
         Some((buffer, at, (data + at as usize) as *mut u8))
@@ -7818,7 +7662,7 @@ impl HostList {
     /// none while lists share their chunks).
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        scratch.chunks.iter().map(|c| c.piece.len).sum()
+        scratch.chunks.iter().map(|c| c.1).sum()
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
@@ -8101,22 +7945,20 @@ impl HostList {
     }
 
     /// A copy source owned exclusively by this list until reset after its
-    /// last execution. A different list can prepare its movie plane across
-    /// the same frames: a buffer of its own, not a piece of a heap ([`HEAPS`]),
-    /// for what is read here is the buffer from its first byte on.
+    /// last execution. A different list can prepare its movie plane concurrently.
     pub(crate) fn plane_upload(
         &self,
         size: u64,
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let (buffer, data) = host()?.upload_buffer(size)?;
-        name(&buffer, || format!("movie plane {size:#x}"));
-        let destination = data as usize;
+        let chunk = take_chunk(host()?, size)?;
+        let source = chunk.buffer.clone();
+        let destination = chunk.data;
         let mut deferred = self.deferred();
-        deferred.hold_upload(buffer.clone(), size);
+        deferred.plane_uploads.push((chunk, size));
         deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
-        Some(buffer)
+        Some(source)
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -8460,7 +8302,7 @@ mod wide_refresh_tests {
 
 /// (`VICTORY_FILL_STATS=1`) What the fills of the frames so far looked like:
 /// how many, how big, and how many of them continue the fill before in the
-/// same upload buffer with the title's bytes continuing too 鈥?the bytes a
+/// same upload buffer with the title's bytes continuing too — the bytes a
 /// copy over the joined range would carry the same way.
 fn fill_stats(fills: &[(usize, usize, usize)]) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -11695,6 +11537,33 @@ mod trail {
 }
 
 #[cfg(test)]
+mod spare {
+    use super::Spare;
+
+    /// Kept things come back by size, the last given first, and nothing is
+    /// kept past the limit.
+    #[test]
+    fn kept_things_come_back_by_size_within_the_limit() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.take(4), None);
+        assert_eq!(spare.give(1, 4, 10), None);
+        assert_eq!(spare.give(2, 1, 10), None);
+        assert_eq!(spare.give(3, 4, 10), None);
+        assert_eq!(spare.bytes, 9);
+        // Past the limit: handed back, nothing changes.
+        assert_eq!(spare.give(4, 4, 10), Some(4));
+        assert_eq!(spare.bytes, 9);
+        assert_eq!(spare.take(2), None, "no thing of that size");
+        assert_eq!(spare.take(4), Some(3));
+        assert_eq!(spare.take(4), Some(1));
+        assert_eq!(spare.take(4), None);
+        assert_eq!(spare.take(1), Some(2));
+        assert_eq!(spare.bytes, 0);
+        assert!(spare.kept.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod refresh_tests {
     use super::Batch;
     use crate::shadow::Shadow;
@@ -12480,44 +12349,6 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
-    }
-
-    #[test]
-    fn idle_heaps_are_kept_by_what_the_machine_can_spare() {
-        use super::{SCRATCH_HEAP, idle_limit};
-        // Asked for by hand: that number, whatever the machine says.
-        assert_eq!(idle_limit(Some(64 << 20), true), 64 << 20);
-        assert_eq!(idle_limit(Some(0), false), 0);
-        // Unasked: one heap on a machine with room, none on a PC of 32 GiB or
-        // less, where a kept heap would cost a segment of the runtime's.
-        assert_eq!(idle_limit(None, false), SCRATCH_HEAP);
-        assert_eq!(idle_limit(None, true), 0);
-    }
-
-    #[test]
-    fn pieces_are_cut_from_a_heap_and_joined_back_into_it() {
-        use super::{PIECE_ALIGN, SCRATCH_HEAP, Space};
-        let mut heap = Space::default();
-        // A piece of 256 KiB and one of 4 MiB from the top.
-        let small = heap.take(256 << 10).unwrap();
-        let big = heap.take(4 << 20).unwrap();
-        assert_eq!((small, big), (0, 256 << 10));
-        assert_eq!(heap.top, (4 << 20) + (256 << 10));
-        assert_eq!(heap.used, (4 << 20) + (256 << 10));
-        // The big one back: the next small piece comes from it, and the top
-        // stays, for the free list has room.
-        heap.give(big, 4 << 20);
-        assert_eq!(heap.used, 256 << 10);
-        assert_eq!(heap.take(256 << 10), Some(big));
-        // Everything back: the pieces join and the top comes down to where
-        // nothing is cut from any more.
-        heap.give(big, 256 << 10);
-        heap.give(small, 256 << 10);
-        assert_eq!(heap.top, 0);
-        assert_eq!(heap.used, 0);
-        // A 4 MiB chunk still fits a whole heap, and one more byte does not.
-        assert!(heap.take(SCRATCH_HEAP).is_some());
-        assert_eq!(heap.take(PIECE_ALIGN), None);
     }
 }
 
