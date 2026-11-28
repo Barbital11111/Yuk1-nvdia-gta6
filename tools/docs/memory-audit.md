@@ -199,7 +199,7 @@ numbers unless the launcher named them. They now decide by the host, and an envi
 less) or `residency::pressured`. The rest is read again on every take of a staging piece, so the number
 follows the host while the title runs; each change writes one line. The meters of item 1 already read back
 this state in `copystat.rs` ("memory, staging blocks: ... rest ... ms, packed: ..."), which a build with
-`--features diagnostics` prints every 5 s ¡ª a plain release build does not.
+`--features diagnostics` prints every 5 s ï¿½ï¿½ a plain release build does not.
 
 Tests: `pool::tests::a_pc_with_little_room_rests_staging_pieces_less_and_packs_them` and
 `host::send::tests::a_pc_with_little_room_keeps_one_submission_of_send_memory_spare` read the choices
@@ -254,3 +254,30 @@ The switch for the environment, added with this: `VICTORY_SCRATCH_SPARE_MB` (the
 chunks kept while no list holds them; unset = the number the machine gives, as before: 128 MiB on a
 PC of 32 GiB or less, 1 GiB with room to spare and `VICTORY_KEEP_FREED` on). Test:
 `host::batch::spare_chunks_are_kept_by_what_the_machine_can_spare`.
+
+## Item 2, acted on: the heaps (2026-11-29)
+
+What the two runs above say to do is the count of upload buffers alive at once, so the chunks are no
+longer buffers: `host::carve` cuts them out of a **heap**, one upload buffer of `SCRATCH_HEAP`
+(32 MiB), and `host::give_chunks` puts a chunk back into its heap instead of handing it to the spare
+list. A list's 256 KiB first chunk and its 4 MiB chunks alike come out of the same heap, and the
+runtime's segment follows the heaps:
+
+- `Space` (in `host.rs`) is the allocator: `take` picks the smallest freed piece that fits (so a big
+  freed piece stays whole for a 4 MiB chunk) and else the top; `give` joins a piece with the ones next
+  to it and brings the top back down when the bytes it gave up were the heap's last. `Scratch` still
+  hands a list its chunks front to back; what changed is only where the bytes come from.
+- heaps are named "a heap of list scratch" for `holders`, and every second (`Host::sweep`) the heaps
+  nothing is cut from go back to the system, all of them while host memory is pressured, else past
+  the one kept: a heap is a live upload buffer of ours, and so costs the runtime a segment.
+- the memory line now reads `their scratch memory: N chunks X MB cut from H heaps Y MB (K of them cut
+  from memory a list had before)` and, at its end, `heaps made: N in X MB`: `H`/`Y` is the number the
+  segments follow, `K` the reuse the heaps were made for.
+- `VICTORY_SCRATCH_SPARE_MB` keeps its name and changes meaning: the bytes of **heaps** kept while
+  nothing is cut from them (one heap without it, none with 0).
+- a movie plane (`HostList::plane_upload`) keeps a buffer of its own: what the title reads there is
+  the buffer from its first byte on, not a piece of a heap.
+
+Tests: `host::batch::pieces_are_cut_from_a_heap_and_joined_back_into_it` (the allocator: cutting,
+joining, the top coming down, a heap's last byte) and
+`host::batch::idle_heaps_are_kept_by_what_the_machine_can_spare`.

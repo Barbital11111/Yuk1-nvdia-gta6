@@ -1054,8 +1054,9 @@ fn log_memory() {
     let views = crate::descriptor::views_kept();
     let own: Vec<u64> = (0..8).map(owned).collect();
     let (chunks_made, chunk_bytes_made) = crate::host::chunks_made();
+    let (heaps_made, heap_bytes_made) = crate::host::heaps_made();
     tracing::info!(
-        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {}); scratch          chunks made since the start: {} in {:.0} MB",
+        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB cut from {} heaps {:.0} MB ({} of them cut          from memory a list had before); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {}); scratch          chunks made since the start: {} in {:.0} MB, heaps made: {} in {:.0} MB",
         alive[0],
         alive[1],
         mb(alive[2]),
@@ -1088,6 +1089,8 @@ fn log_memory() {
         own[7],
         chunks_made,
         mb(chunk_bytes_made),
+        heaps_made,
+        mb(heap_bytes_made),
     );    // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.

@@ -2180,6 +2180,14 @@ impl<'a> Lower<'a> {
             // host wave's OR holds: the same run as with the console wave's OR
             r
         } else if self.exchange.is_some() {
+            if std::env::var_os("VICTORY_WAVE_TRACE").is_some() {
+                eprintln!(
+                    "WAVE-TRACE shape exchange op={op:?} prefix={:?} all_lanes={} float={float} float_tree_here={}",
+                    prefix,
+                    self.all_lanes(self.cur_ir),
+                    super::float_tree_here()
+                );
+            }
             if !self.all_lanes(self.cur_ir) {
                 need(self.cur_ir);
                 // (VICTORY_WAVE_DIVERGENT_REDUCE=1) The console's EXEC is partial here, but the
@@ -2210,6 +2218,18 @@ impl<'a> Lower<'a> {
                     let zero = if float { self.s.m.f32(0) } else { self.s.m.i32(0) };
                     let add = self.s.m.select(c, upper, lo, zero);
                     self.s.m.bin(c, Bin::Add, r, add)
+                }
+                None if op == Op::AddF && super::float_tree_here() => {
+                    // the console's balanced tree over this half's 32 lanes, then the two host
+                    // waves add their halves' sums (the tree's last level): bit for bit the
+                    // console's order, where `host_wave_op`'s own order is not and shows as
+                    // 16-by-16 patches on open water.
+                    let mine = self.float_tree(arg, 5, on);
+                    let mb = self.as_int(mine);
+                    let c = self.cur;
+                    let (lo, hi) = self.exchange_halves(c, mb);
+                    let (lo, hi) = (self.as_float(lo), self.as_float(hi));
+                    self.s.m.bin(c, Bin::Add, lo, hi)
                 }
                 None => {
                     let rb = bits(self, r);
@@ -2350,6 +2370,22 @@ impl<'a> Lower<'a> {
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
         let (lo, hi) = if float { (self.as_float(lo), self.as_float(hi)) } else { (lo, hi) };
+        if op == Op::AddF && prefix.is_none() && super::float_tree_here() {
+            // The console's balanced tree over its 64 lanes, level by level: five levels
+            // within each half (lanes differ in one of the low five bits), then the two
+            // halves' sums added, which one host thread holds both lanes of. `host_wave_op`
+            // adds this host wave's terms in the host's own order, which rounds differently,
+            // and a tile classification read from such a sum shows as 16-by-16 patches on
+            // the title's open water. (`VICTORY_WAVE_FLOAT_TREE_ONLY=<hashes>`.)
+            let [on_lo, on_hi] = self.both(|l| l.boolean(m, c))?;
+            if std::env::var_os("VICTORY_WAVE_TRACE").is_some() {
+                eprintln!("WAVE-TRACE paired float_tree block={}", self.cur_ir);
+            }
+            let (mine_lo, mine_hi) = (self.float_tree(lo, 5, on_lo), self.float_tree(hi, 5, on_hi));
+            let total = self.s.m.bin(c, Bin::Add, mine_lo, mine_hi);
+            let r = self.as_int(total);
+            return Ok([r, r]);
+        }
         let r = match prefix {
             Some(inclusive) => {
                 let mine = self.host_wave_op(op, lo, float, Some(inclusive))?;
@@ -2482,6 +2518,58 @@ impl<'a> Lower<'a> {
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);
         self.s.m.bin(c, Bin::Or, first, sum)
+    }
+
+    /// A 32-bit float wave sum over this host wave's lanes, bit for bit as the console adds it:
+    /// `v_add_f32` rounds every addition, so the order counts, and the compiler's is the
+    /// balanced tree over the lanes in their order (lanes 2k and 2k+1, then pairs, ... up to the
+    /// host wave's halves; [`super::wave::buddies`]). `x` is each lane's f32 term, the identity
+    /// (+0) in the lanes outside the mask; `on` is true in the lanes the console runs. Each lane
+    /// adds its partner's partial sum, read from the first lane there is of the partner's run
+    /// (the lanes that differ in the low `step` bits), and +0 without one, so a lane that is
+    /// elsewhere counts as the console's does. `steps` levels (5 over 32 host lanes, 6 over 64);
+    /// a result over two host waves of 32 is their halves' sums added last, by the caller.
+    fn float_tree(&mut self, x: V, steps: u32, on: V) -> V {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let zero = self.s.m.i32(0);
+        let fzero = self.s.m.f32(0);
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        // the console lanes that run, as a two-word ballot over the host wave
+        self.s.flags |= flags::WAVE_OPS;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+        let (blo, bhi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        // `v` of the first lane that runs among the `n` (a power of two) lanes from `base`: +0 of
+        // none, read as f32 (through its bits, which `waveReadLaneAt` moves).
+        let first_of = |l: &mut Self, v: V, base: V, n: u32| {
+            let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
+            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+            let word = l.s.m.select(c, lower, blo, bhi);
+            let shift = l.s.m.bin(c, Bin::And, base, k31);
+            let word = l.s.m.bin(c, Bin::LShr, word, shift);
+            let run = l.s.m.i32(u32::MAX >> (32 - n));
+            let word = l.s.m.bin(c, Bin::And, word, run);
+            let any = l.s.m.cmp(c, pred::NE, word, zero);
+            let nth = l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
+            let from = l.s.m.bin(c, Bin::Add, base, nth);
+            // (no lane there: this one, which runs; the read is not used)
+            let from = l.s.m.select(c, any, from, lane);
+            let bits = l.as_int(v);
+            let got = l.read_lane(bits, from);
+            let got = l.s.m.cast(c, Cast::Bitcast, got, f32t);
+            l.s.m.select(c, any, got, fzero)
+        };
+        let mut sum = x;
+        for step in 0..steps {
+            let bit = self.s.m.i32(1 << step);
+            let run = self.s.m.i32(!((1 << step) - 1));
+            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            let partner = self.s.m.bin(c, Bin::And, partner, run);
+            let theirs = first_of(self, sum, partner, 1 << step);
+            sum = self.s.m.bin(c, Bin::Add, sum, theirs);
+        }
+        sum
     }
 
     /// The last addition of [`Self::half_sum`]'s tree: the sums of a console wave's two halves
@@ -3893,7 +3981,10 @@ impl<'a> Lower<'a> {
                         if !self.local_ok && !self.local_any {
                             return Err("a lane mask read as data in a half-wave");
                         }
-                    } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
+                    } else if !self.exchange.as_ref().is_some_and(|e| e.1)
+                        && !b.is_none_or(|b| self.all_lanes(b))
+                        && !super::approx_here()
+                    {
                         // (a group of 32 or fewer has no other half to exchange with)
                         need(b.unwrap_or(0));
                         return Err(DIVERGENT_MASK_EXCHANGE);
@@ -4656,7 +4747,7 @@ impl<'a> Lower<'a> {
         if local_any || !self.exchange.as_ref().is_some_and(|e| !e.1) {
             return Ok(some);
         }
-        if !made.is_none_or(|b| self.all_lanes(b)) {
+        if !made.is_none_or(|b| self.all_lanes(b)) && !super::approx_here() {
             need(made.unwrap_or(0));
             return Err(DIVERGENT_MASK_EXCHANGE);
         }
@@ -5300,6 +5391,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
+        if std::env::var_os("VICTORY_WAVE_TRACE").is_some() {
+            eprintln!("WAVE-TRACE first_live_lane guard={}", guard.is_some());
+        }
         let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
         let Some(g) = guard else {
             return (first, self.s.m.bool(true));
@@ -9659,8 +9753,11 @@ impl<'a> Lower<'a> {
                         // first lane, exact when the value is the same in every lane of
                         // the console wave (the ray-tracing builder's scans read a sum of
                         // scalars this way, inside a loop whose exit is per console wave).
+                        // `VICTORY_WAVE_FIRSTLANE_ONLY=<hashes>` gives the shortcut to the
+                        // programs it names: the two water volumetrics have no other form.
                         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        if *OWN.get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
+                        let own = *OWN.get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_OWN").is_some_and(|v| v == "1"));
+                        if own || super::firstlane_here() {
                             return int(self, mine);
                         }
                         need(self.cur_ir);
@@ -14142,9 +14239,12 @@ mod w_tests {
         for file in list.to_string_lossy().split(';').filter(|f| !f.is_empty()) {
             let bytes = std::fs::read(file).expect("the file");
             let name = std::path::Path::new(file).file_name().unwrap().to_string_lossy().to_string();
+            // the title keys the per-program gates on this hash; the harness takes it from the
+            // file's stem so VICTORY_WAVE_* name lists reach the same programs they do in game.
+            let hash = std::path::Path::new(file).file_stem().unwrap().to_string_lossy().to_string();
             for (once, reuse) in [(false, false), (true, false), (false, true), (true, true)] {
                 let was = (super::TEST_FAULT_NOTE_ONCE.replace(Some(once)), super::TEST_BASE_REUSE.replace(Some(reuse)));
-                match crate::emit::translate(&bytes) {
+                match crate::emit::with_program(&hash, || crate::emit::translate(&bytes)) {
                     Ok(s) => {
                         eprintln!("{name} FAULT_NOTE_ONCE {once} BASE_REUSE {reuse}: dxil {} bytes", s.dxil.len());
                         if let Some(dir) = &dump {

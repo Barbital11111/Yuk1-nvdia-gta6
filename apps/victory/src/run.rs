@@ -167,6 +167,10 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // The size the title draws for and its render scale (`VICTORY_OUTPUT`,
+        // `VICTORY_RENDER_SCALE`; ported from clankenjoyer/scarlet-fps 4ef4150).
+        // SAFETY: as above.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
     #[cfg(windows)]
     if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {

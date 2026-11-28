@@ -875,6 +875,63 @@ pub(crate) fn divergent_here() -> bool {
     listed(divergent_only())
 }
 
+/// `VICTORY_WAVE_FIRSTLANE_ONLY`: the programs that may read the host wave's own first lane
+/// where not every lane runs ([`lower`]: the `VICTORY_FIRSTLANE_OWN` shortcut, per program).
+/// The two water volumetrics read a first lane under a partial mask, and the console's first
+/// lane may then be in the other host wave; taken as this wave's own first lane the value is
+/// the same whenever the console wave holds one value, which is what these two count. Named
+/// here rather than switched on for every program: for a program where the lanes differ it
+/// reads another lane's value, and that is visible as the world flickering.
+pub(crate) fn firstlane_only() -> &'static std::collections::HashSet<u64> {
+    static LIST: std::sync::OnceLock<std::collections::HashSet<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| hash_list("VICTORY_WAVE_FIRSTLANE_ONLY"))
+}
+
+/// Whether the program being translated is one [`firstlane_only`] names.
+pub(crate) fn firstlane_here() -> bool {
+    listed(firstlane_only())
+}
+
+/// `VICTORY_WAVE_FLOAT_TREE_ONLY`: the programs whose 32-bit float wave sum is built as the
+/// console's balanced tree over the lanes in their order ([`lower::float_tree`]) instead of a
+/// host `WaveActiveSum` of each half added to the other. `v_add_f32` rounds every addition, so
+/// the order counts: the host's own order differs from the console's and a sum that feeds a
+/// classification byte comes out as hard-edged 16-by-16 patches on open water. Named per program
+/// rather than switched on for all: the two water volumetrics (`5dc3b25986622949`,
+/// `6f225b641c5b0708`) are the sums a tile classification reads, and the tree costs a butterfly of
+/// reads where the host op was one instruction.
+pub(crate) fn float_tree_only() -> &'static std::collections::HashSet<u64> {
+    static LIST: std::sync::OnceLock<std::collections::HashSet<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| hash_list("VICTORY_WAVE_FLOAT_TREE_ONLY"))
+}
+
+/// Whether the program being translated is one [`float_tree_only`] names.
+pub(crate) fn float_tree_here() -> bool {
+    listed(float_tree_only())
+}
+
+/// `VICTORY_WAVE_MASK_ONLY`: the programs that may exchange a lane mask (ballot, any/all,
+/// a mask read as data) where not every lane runs. The two water volumetrics read the mask
+/// of the lanes that hold a bit; the halves still exchange their 32 bits, and the lanes that
+/// take no part are those the console's own mask leaves out. Named per program because for a
+/// program whose branches are per lane the exchanged mask claims lanes that are not running.
+pub(crate) fn mask_only() -> &'static std::collections::HashSet<u64> {
+    static LIST: std::sync::OnceLock<std::collections::HashSet<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| hash_list("VICTORY_WAVE_MASK_ONLY"))
+}
+
+/// Whether the program being translated is one [`mask_only`] names.
+pub(crate) fn mask_here() -> bool {
+    listed(mask_only())
+}
+
+/// Whether this program may take the readings the console's partial waves need: a sum or a
+/// first lane or a mask taken while not every lane runs, each of which [`divergent_only`],
+/// [`firstlane_only`] and [`mask_only`] name separately.
+pub(crate) fn approx_here() -> bool {
+    divergent_here() || firstlane_here() || mask_here()
+}
+
 #[cfg(test)]
 mod per_program_lists {
     use super::*;
