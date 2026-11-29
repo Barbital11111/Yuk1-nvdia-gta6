@@ -1719,7 +1719,11 @@ fn emit_program_plain(
             .map(|(n, &w)| {
                 let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    // (Marvisak #2983) D3D12_FILTER_REDUCTION_TYPE occupies
+                    // bits 7..=8 (0x180): clear a min/max reduction the console
+                    // sampler asked for before setting COMPARISON (0x80), or
+                    // the runtime sees an impossible filter and samples differ.
+                    s.filter = (s.filter & !0x180) | 0x80;
                 }
                 s
             })

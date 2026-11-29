@@ -11639,6 +11639,12 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
+        // A load or sample with no channel enabled returns the first;
+        // an image store with no channel enabled would write nothing, which
+        // the console also refuses.
+        if name == "image_store" && *dmask == 0 {
+            return Err("an image store with no channels");
+        }
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
@@ -11810,13 +11816,11 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
+            // shortcut: stores are taken to write channels of a float format
+            // (the console converts by the view's format). A channel the write
+            // turns off is given 0, which the view's format drops again.
             // One channel goes into a view the program also counts in.
             let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
-            }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11853,17 +11857,26 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut vals = Vec::new();
-            let mut origin = Vec::new();
+            let fzero = self.s.m.f32(0);
+            let mut vals = Vec::with_capacity(4);
+            let mut origin = Vec::with_capacity(4);
+            let mut idx = 0u8;
             for k in 0..4u8 {
+                if *dmask >> k & 1 == 0 {
+                    // (fxceless #332) A channel the store turns off keeps
+                    // nothing: 0, which the view's format drops.
+                    vals.push(fzero);
+                    origin.push(false);
+                    continue;
+                }
                 // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+                let r = if *d16 { idx / 2 } else { idx };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
                 // (Fox T, `VICTORY_NAN_METER`) Whether a float operation made it.
                 origin.push(*d16 || self.floats.contains_key(&v));
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if idx % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
@@ -11873,6 +11886,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.float_of(v)?
                 });
+                idx += 1;
             }
             // (Fox T, `VICTORY_NAN_METER`) What the program stores, counted.
             for (&v, &float) in vals.iter().zip(&origin) {

@@ -266,8 +266,21 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     }
     // Sixteen bits of a number only the card knows may be signed.
     assert!(program([0xF020_1108, 0x8002_0300], 0x7E06_0302).is_err()); // v3 = v2
-    // A store of two channels says nothing about the view.
-    assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
+    // A store of two channels says nothing about the view, but it translates:
+    // the channels it turns off are given 0, which the view's format drops
+    // (fxceless #332, `image_store` of some channels).
+    let shader = program([0xF020_1308, 0x0002_0300], 0x7E06_0289).expect("translates");
+    let texel = [[0.0; 4]; 1];
+    let views = [
+        View::UintTextureUav(1, 1),
+        View::Texture(1, 1, &texel),
+        View::RawUav(2),
+    ];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[0], 10, "{label}");
+    }
+    // No channel at all is still refused (dmask 0 of four).
+    assert!(program([0xF020_1008, 0x0002_0300], 0x7E06_0289).is_err());
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
