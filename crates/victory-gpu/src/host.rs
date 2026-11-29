@@ -10541,8 +10541,8 @@ impl Host {
             Some((
                 over,
                 D3D12_RESOURCE_STATES(over_state as i32),
-                crate::compose::view(&desc)?,
-                crate::compose::view(&over_desc)?,
+                crate::compose::view(&desc, true)?,
+                crate::compose::view(&over_desc, false)?,
             ))
         });
         let format = if planes.is_some() {

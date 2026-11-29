@@ -601,7 +601,8 @@ pub(crate) struct Spans {
 pub(crate) enum Rule {
     /// When it starts where the older one starts: at the same address
     /// with another length, or within the older one's first [`HEAD`]
-    /// bytes (or the older within its own). No two textures share the
+    /// bytes (or the older within its own), capped at each texture's end.
+    /// No two textures share the
     /// block of their smallest levels. A view that only reaches into the
     /// address range of an older texture's larger levels says nothing.
     #[default]
@@ -621,6 +622,13 @@ pub(crate) enum Rule {
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
+
+/// Whether one texture starts inside the other's actual head. A small
+/// texture's head ends at its own end, so packed neighbours can coexist.
+fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    let (earlier, earlier_end, later) = if a <= b { (a, a_end, b) } else { (b, b_end, a) };
+    later < earlier_end && later - earlier < HEAD
+}
 
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
@@ -659,7 +667,7 @@ impl Spans {
             return Vec::new();
         }
         self.forget(index);
-        if end <= start {
+        if start == 0 || end <= start {
             return Vec::new();
         }
         let rule = self.rule;
@@ -668,6 +676,7 @@ impl Spans {
             Rule::Start => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                .filter(|&(&at, span)| heads_meet(at, span.0, start, end))
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -726,7 +735,11 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+        let after_head = start.saturating_add(HEAD);
+        if after_head >= end {
+            return None;
+        }
+        self.by_start.range(after_head..end).next().map(|(at, _)| *at)
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -3271,8 +3284,10 @@ impl HostHeap {
                 // view's description, after format, dimension, mapping
                 // and a pad.)
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
-                Some((resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held))))
+                (at != 0).then(|| {
+                    let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
+                    (resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held)))
+                })
             }
             _ => None,
         };
@@ -5822,6 +5837,37 @@ mod tests {
         assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
         // Multisampled UAVs need a cap; they stay 2D.
         assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
+    }
+
+    #[test]
+    fn packed_small_placed_textures_keep_disjoint_slots() {
+        let mut spans = Spans::default();
+        assert_eq!(spans.rule, Rule::Start);
+        let at = 0xc_042b_e000u64;
+        // Reverse order matters: the shorter span can be the new one.
+        assert!(spans.note(2, at + 0x100, at + 0x200, true).is_empty());
+        assert!(spans.note(1, at, at + 0x100, true).is_empty());
+        assert!(spans.note(3, at + 0xa00, at + 0xb00, true).is_empty());
+        assert_eq!(spans.slots_holding(at, at + 0x100), vec![1]);
+        assert_eq!(spans.slots_holding(at + 0x100, at + 0x200), vec![2]);
+        assert_eq!(spans.next_start(at, at + 0x100), None);
+        assert_eq!(spans.next_start(at, at + HEAD), None);
+        assert_eq!(spans.note(4, at + 0x80, at + 0x180, true), vec![1, 2]);
+        assert_eq!(spans.slots_at(at + 0xa00), vec![3]);
+        assert_eq!(spans.note(5, at + 0xa00, at + 0xc00, true), vec![3]);
+    }
+
+    #[test]
+    fn zero_address_views_release_old_placed_spans() {
+        let mut spans = Spans::default();
+        let at = 0xc_042b_e000u64;
+        assert!(spans.note(1, at, at + 0x100, true).is_empty());
+        spans.shows(1, 2, at + 0x100);
+        assert!(spans.note(1, 0, 0x100, true).is_empty());
+        assert!(spans.note(2, 0, 0x1000, true).is_empty());
+        assert!(spans.slots_at(0).is_empty());
+        assert!(spans.slots_at(at).is_empty());
+        assert!(!spans.first.contains_key(&1));
     }
 
     /// What the texture code asks of the spans (levels on demand): where

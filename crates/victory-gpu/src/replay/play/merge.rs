@@ -9,8 +9,7 @@
 //! CPU to a buffer the card writes, words the card has written since the
 //! start of the frame (which are not what was last put there) stay.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::core::s;
 
 use super::*;
 
@@ -55,6 +54,44 @@ pub(super) struct Merger {
 }
 
 const CALLS: u64 = 1 << 16;
+
+fn merge_pipeline(device: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1"))
+        .context("compiling the replay merge shader")?;
+    // SAFETY: the code and root live through pipeline creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        })?;
+        Ok((root, pso))
+    }
+}
+
+/// # Safety
+/// The list has the merge pipeline and root signature bound. The addresses
+/// name live buffers large enough for the access, in the states of their views.
+unsafe fn merge_words(
+    list: &ID3D12GraphicsCommandList,
+    words: u32,
+    call: u32,
+    [from, to, base, counts]: [u64; 4],
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        list.SetComputeRoot32BitConstants(0, 2, [words, call].as_ptr().cast(), 0);
+        list.SetComputeRootUnorderedAccessView(4, counts);
+        list.SetComputeRootShaderResourceView(1, from);
+        list.SetComputeRootUnorderedAccessView(2, to);
+        list.SetComputeRootUnorderedAccessView(3, base);
+        list.Dispatch(words.div_ceil(64), 1, 1);
+    }
+}
 
 impl Player {
     /// The copy of a piece of a card buffer's CPU side to it: its source's
@@ -131,12 +168,12 @@ impl Player {
                         calls.push((*id, at + done, n));
                     }
                     drop(calls);
-                    list.SetComputeRoot32BitConstants(0, 2, [words, call].as_ptr().cast(), 0);
-                    list.SetComputeRootUnorderedAccessView(4, m.counts.GetGPUVirtualAddress());
-                    list.SetComputeRootShaderResourceView(1, from + source + done);
-                    list.SetComputeRootUnorderedAccessView(2, o.va + at + done);
-                    list.SetComputeRootUnorderedAccessView(3, base + at + done);
-                    list.Dispatch(words.div_ceil(64), 1, 1);
+                    merge_words(list, words, call, [
+                        from + source + done,
+                        o.va + at + done,
+                        base + at + done,
+                        m.counts.GetGPUVirtualAddress(),
+                    ]);
                     done += n;
                 }
             }
@@ -152,41 +189,7 @@ impl Player {
         if !on || self.merger.is_some() {
             return Ok(());
         }
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the blob's own
-        // bytes.
-        let (root, pso) = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                None,
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-            let code = code.context("no merge shader")?;
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
-            let pso =
-                self.device
-                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: bytes.as_ptr().cast(),
-                            BytecodeLength: bytes.len(),
-                        },
-                        ..Default::default()
-                    })?;
-            (root, pso)
-        };
+        let (root, pso) = merge_pipeline(&self.device)?;
         let mut ids: HashSet<u32> = HashSet::new();
         for c in self.commands.iter().flatten() {
             if let Cmd::CopyBuffer { dst, src, .. } = c
@@ -287,5 +290,75 @@ impl Player {
             ));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a runtime shader compiler"]
+    fn merge_preserves_gpu_writes_and_counts_cpu_changes() -> Result<()> {
+        let host = crate::host::host().context("a D3D12 device")?;
+        let device = &host.device;
+        let (root, pso) = merge_pipeline(device)?;
+        const BYTES: u64 = 16;
+        let (upload, upload_bytes) = gpu::buffer(
+            device, D3D12_HEAP_TYPE_UPLOAD, 4 * BYTES, D3D12_RESOURCE_FLAG_NONE,
+        )?;
+        let (readback, readback_bytes) = gpu::buffer(
+            device, D3D12_HEAP_TYPE_READBACK, 3 * BYTES, D3D12_RESOURCE_FLAG_NONE,
+        )?;
+        let target = || {
+            gpu::buffer(device, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                .map(|(buffer, _)| buffer)
+        };
+        let output = [target()?, target()?, target()?];
+        let initial: [[u32; 4]; 4] = [
+            [2, 5, 8, 9], // CPU copy
+            [1, 6, 7, 9], // destination after shader writes
+            [1, 5, 6, 9], // merge base
+            [0; 4],        // counters and guard word
+        ];
+        // SAFETY: the mapped upload has room for all four rows.
+        unsafe { std::ptr::copy_nonoverlapping(initial.as_ptr(), upload_bytes.cast(), initial.len()) };
+        // SAFETY: plain queue creation.
+        let queue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())? };
+        let mut worker = Worker::new(device, &queue)?;
+        // Separate submissions allow the buffers to decay to COMMON, as in replay.
+        worker.run(|list| {
+            // SAFETY: buffers are live, and the source contains each row.
+            unsafe {
+                for (i, buffer) in output.iter().enumerate() {
+                    list.CopyBufferRegion(buffer, 0, &upload, (i as u64 + 1) * BYTES, BYTES);
+                }
+            }
+        })?;
+        worker.run(|list| {
+            // SAFETY: live buffers and the same bindings used by replay.
+            unsafe {
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                merge_words(list, 4, 0, [
+                    upload.GetGPUVirtualAddress(),
+                    output[0].GetGPUVirtualAddress(),
+                    output[1].GetGPUVirtualAddress(),
+                    output[2].GetGPUVirtualAddress(),
+                ]);
+            }
+        })?;
+        worker.run(|list| {
+            // SAFETY: the readback can hold all three output rows.
+            unsafe {
+                for (i, buffer) in output.iter().enumerate() {
+                    list.CopyBufferRegion(&readback, i as u64 * BYTES, buffer, 0, BYTES);
+                }
+            }
+        })?;
+        // SAFETY: the worker waited for the copy into three mapped rows.
+        let got = unsafe { std::slice::from_raw_parts(readback_bytes.cast::<[u32; 4]>(), 3) };
+        assert_eq!(got, &[[2, 6, 7, 9], [2, 5, 6, 9], [1, 2, 1, 0]]);
+        Ok(())
     }
 }

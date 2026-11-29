@@ -109,6 +109,12 @@ const FAULTS_ALL: usize = 2048;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
+/// Whether a page falls in the title-memory window that has a directory
+/// entry. The last entry is reserved for accesses beyond the window.
+fn in_title_window(page: u64) -> bool {
+    page >= (1u64 << 32) / PAGE && page < u64::from(MEMORY_PAGES) - 1
+}
+
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -190,7 +196,11 @@ struct Memory {
 struct Stats {
     from: Option<(std::time::Instant, u64)>,
     uses: [u64; 2],
+    /// Fault reports within the title window, outside it, and within it but
+    /// skipped because a mapping limit was reached.
     faults: u64,
+    faults_outside: u64,
+    faults_at_limit: u64,
     unknown: u64,
     back: u64,
     /// Pages looked at, bytes that changed, packed structures sent.
@@ -283,7 +293,7 @@ impl Memory {
     fn possible(&mut self, page: u64) -> bool {
         // Not the last entry: addresses past the directory read it, and it
         // stays empty.
-        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+        if !in_title_window(page) || self.refused.contains(&page) {
             return false;
         }
         let at = (page * PAGE) as usize;
@@ -663,11 +673,16 @@ impl Memory {
             // a number missed now is written again next frame.
             let at = unsafe { self.faults.1.add(i) };
             // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
-                pages.push(u64::from(page));
-                // SAFETY: as above.
-                unsafe { at.write_volatile(0) };
+            let page = u64::from(unsafe { at.read_volatile() });
+            if page == 0 {
+                continue;
+            }
+            // SAFETY: as above, including entries outside the title window.
+            unsafe { at.write_volatile(0) };
+            if in_title_window(page) {
+                pages.push(page);
+            } else {
+                self.stats.faults_outside += 1;
             }
         }
         if pages.is_empty() {
@@ -675,14 +690,23 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        let mut at_limit = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if self.copy_of(page).is_some() {
+                continue;
+            }
+            if made >= FAULTS || self.faulted >= FAULTS_ALL {
+                at_limit += 1;
+                continue;
+            }
+            if self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
             }
         }
         self.stats.faults += pages.len() as u64;
+        self.stats.faults_at_limit += at_limit;
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -697,8 +721,9 @@ impl Memory {
                 pages = pages.len(),
                 made,
                 held = self.pages.len(),
+                at_limit,
                 ?some,
-                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
+                "title memory by address: shaders touched pages that had no copy (reads returned zero, writes were dropped)"
             );
         }
     }
@@ -771,7 +796,8 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
+             {:.1} fault entries a frame were outside the title window, {:.1} unmapped entries a frame were skipped at the fault limits",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -793,7 +819,9 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            s.faults_outside as f64 / frames,
+            s.faults_at_limit as f64 / frames
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -1282,6 +1310,19 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_window_excludes_host_addresses_and_the_sink_page() {
+        let first = 0x1_0000;
+        let sink = u64::from(MEMORY_PAGES) - 1;
+        assert!(!in_title_window(0));
+        assert!(!in_title_window(first - 1));
+        assert!(in_title_window(first));
+        assert!(in_title_window(sink - 1));
+        assert!(!in_title_window(sink));
+        assert!(!in_title_window(sink + 1));
+        assert!(!in_title_window(u64::MAX));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
