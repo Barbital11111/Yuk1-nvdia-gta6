@@ -441,6 +441,10 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
+    /// (fxceless #3149) What a register held before a paired first half wrote
+    /// it, by the value that half produced: the second half needs it for the
+    /// lanes its own guard leaves out.
+    interp_before: HashMap<Value, Val>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -1796,6 +1800,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
+            interp_before: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -4993,11 +4998,28 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        self.write_placed_with_prev(inst, reg, x, guard, None);
+    }
+
+    /// [`Self::write_placed`] keeping `prev` (else the instruction's own read of
+    /// `reg`, else 0) in the lanes outside `guard`.
+    ///
+    /// (fxceless #3149) A second half of an interpolation writes the register its
+    /// first half already wrote, so the instruction's own read no longer holds
+    /// what the lanes that skipped both halves should keep.
+    fn write_placed_with_prev(
+        &mut self,
+        inst: &Inst,
+        reg: Reg,
+        x: V,
+        guard: Option<V>,
+        prev: Option<Val>,
+    ) {
         let Some(new) = inst.write(reg) else { return };
         let x = match (guard, reg) {
             (Some(g), Reg::V(_)) => {
-                let old = match inst.read(reg).map(|o| self.i32_of(o)) {
-                    Some(Ok(o)) => o,
+                let old = match prev.or_else(|| inst.read(reg).and_then(|o| self.vals.get(&o).copied())) {
+                    Some(Val::I32(o)) => o,
                     // The validator refuses reads of undef.
                     _ => self.s.m.i32(0),
                 };
@@ -11506,7 +11528,28 @@ impl<'a> Lower<'a> {
             }
         };
         // A pixel interpolates in every lane; guards only hide inactive ones.
-        self.write(inst, Reg::V(reg), x, None);
+        // (fxceless #3149, `VICTORY_INTERP_GUARD=1`) A second half whose guard is
+        // stricter than its first half's must give the lanes it leaves out what
+        // they held before the pair ran: the first half's own write put its own
+        // value there.
+        static INTERP_GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*INTERP_GUARD.get_or_init(|| super::base_switch("VICTORY_INTERP_GUARD")) {
+            self.write(inst, Reg::V(reg), x, None);
+            return Ok(());
+        }
+        let Some(new) = inst.write(Reg::V(reg)) else {
+            return Ok(());
+        };
+        let before = self.vals.get(&new).copied();
+        let guard = self.guard(site.0, site.1)?;
+        let prev = match (guard, inst.read(Reg::V(reg))) {
+            (Some(_), Some(old)) => self.interp_before.get(&old).copied().or(before),
+            _ => before,
+        };
+        if let Some(before) = before {
+            self.interp_before.insert(new, before);
+        }
+        self.write_placed_with_prev(inst, Reg::V(reg), x, guard, prev);
         Ok(())
     }
 
