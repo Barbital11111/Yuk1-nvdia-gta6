@@ -538,6 +538,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Sole-entry latches whose cap can follow the original loop exit.
+    guarded_latches: HashMap<usize, usize>,
     /// The program tests rays against tree nodes (`image_bvh*`): its loops
     /// are cut at [`TRACE_LOOP_LIMIT`].
     traces: bool,
@@ -1856,6 +1858,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            guarded_latches: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             abort: None,
             twin: paired.then(Box::default),
@@ -2710,6 +2713,15 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+            }
+        }
+        if self.exchange.is_some() && self.x.native.wave64 && host_max_wave() == 32
+            && super::rejoin_latches_here()
+        {
+            for &latch in &order {
+                if let Some(header) = self.tested_latch(latch) {
+                    self.guarded_latches.insert(latch, header);
+                }
             }
         }
         self.cur = self.s.entry;
@@ -13424,6 +13436,46 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// An early return on a divergent loop's back edge gives the two host waves no
+    /// common loop exit before a group exchange. Keep the cap on the original test
+    /// when its continue arm is the sole entrance to an unconditional latch.
+    fn tested_latch(&self, latch: usize) -> Option<usize> {
+        let p = self.x.p;
+        let LaneExit::Jump(header) = self.x.st.exits[latch] else { return None };
+        if !self.counters.contains_key(&header) || self.rpo[latch] <= self.rpo[header] {
+            return None;
+        }
+        let &[test] = p.blocks[latch].preds.as_slice() else { return None };
+        let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[test] else { return None };
+        let other = if taken == latch {
+            not_taken
+        } else if not_taken == latch {
+            taken
+        } else {
+            return None;
+        };
+        // If both arms lead back to loops, keep the separate safety limits.
+        if matches!(self.x.st.exits[other], LaneExit::Jump(h)
+            if self.counters.contains_key(&h) && self.rpo[h] <= self.rpo[other])
+        {
+            return None;
+        }
+        // Walk the natural loop backwards. A path that bypasses the header
+        // would make its counter unavailable at the test.
+        let mut inside = HashSet::from([header]);
+        let mut pending = vec![latch];
+        while let Some(b) = pending.pop() {
+            if self.rpo[b] < self.rpo[header] {
+                return None;
+            }
+            if inside.insert(b) {
+                pending.extend(p.blocks[b].preds.iter().copied().filter(|&q| self.block[q].is_some()));
+            }
+        }
+        let other_is_back_edge = self.counters.contains_key(&other) && self.rpo[other] <= self.rpo[test];
+        (!inside.contains(&other) && !other_is_back_edge).then_some(header)
+    }
+
     fn exit(&mut self, b: usize) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
@@ -13431,9 +13483,14 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.guarded_latches.contains_key(&b) {
+                    self.advance_iteration(t);
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -13484,6 +13541,12 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(&header) = self.guarded_latches.get(&taken) {
+                    let more = self.can_enter_latch(header, pred::IULT);
+                    self.s.m.bin(self.cur, Bin::And, cond, more)
+                } else if let Some(&header) = self.guarded_latches.get(&not_taken) {
+                    let stop = self.can_enter_latch(header, pred::IUGE);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
                     cond
                 };
@@ -13532,12 +13595,33 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let next = self.advance_iteration(to);
+        let limit = self.s.m.i32(self.iteration_limit());
+        let check = self.s.m.cmp(self.cur, p, next, limit);
+        self.s.m.tag(check, Tag::Counter);
+        check
+    }
+
+    fn advance_iteration(&mut self, to: usize) -> V {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
+        self.counters.get_mut(&to).expect("header").1.push((next, c));
+        next
+    }
+
+    fn can_enter_latch(&mut self, header: usize, p: u8) -> V {
+        let (count, _) = self.counters[&header];
+        let last = self.s.m.i32(self.iteration_limit() - 1);
+        let check = self.s.m.cmp(self.cur, p, count, last);
+        self.s.m.tag(check, Tag::Counter);
+        check
+    }
+
+    fn iteration_limit(&self) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -13549,23 +13633,14 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
+        match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             // (portB: soldsawn's ray-walk cap, a speed change, `VICTORY_TRACE_LOOP_LIMIT=1`)
             LOOP_LIMIT if self.traces && super::base_switch("VICTORY_TRACE_LOOP_LIMIT") => TRACE_LOOP_LIMIT,
             LOOP_LIMIT => 1 << 12,
             named => named,
-        };
-        let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.tag(over, Tag::Counter);
-        over
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

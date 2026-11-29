@@ -790,6 +790,12 @@ fn hash_list(name: &'static str) -> std::collections::HashSet<u64> {
         .collect()
 }
 
+/// Programs validated with normal-exit loop caps; an empty list keeps the existing policy.
+fn rejoin_latches_here() -> bool {
+    static LIST: std::sync::OnceLock<std::collections::HashSet<u64>> = std::sync::OnceLock::new();
+    listed(LIST.get_or_init(|| hash_list("VICTORY_LOOP_REJOIN")))
+}
+
 fn wide_only() -> &'static std::collections::HashSet<u64> {
     static LIST: std::sync::OnceLock<std::collections::HashSet<u64>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| hash_list("VICTORY_WAVE_WIDE_ONLY"))
@@ -1897,6 +1903,23 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires VICTORY_TEST_HBO, VICTORY_LOOP_REJOIN=2f03a2df10503cef and SDK dxc"]
+    fn hbo_loop_cap_reaches_the_normal_exit() {
+        let bytes = std::fs::read(std::env::var_os("VICTORY_TEST_HBO").unwrap()).unwrap();
+        assert_eq!(&bytes[4..20], &0x6e87de15f83da7f6922abad0bb32f98cu128.to_be_bytes());
+        super::set_host_max_wave(32);
+        let shader = super::with_program("2f03a2df10503cef", || super::translate(&bytes)).unwrap();
+        let ir = dump_dxil(&shader.dxil).expect("SDK dxc disassembly");
+        assert!(
+            !ir.lines().any(|line| line.contains("icmp ult i32") && line.ends_with(", 4096")),
+            "HBO still has the independent back-edge cap that branches to ret void"
+        );
+        assert!(ir.lines().any(|line| line.contains("icmp u") && line.ends_with(", 4095")),
+            "HBO must still enforce the same trip limit at the ordinary exit test");
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
