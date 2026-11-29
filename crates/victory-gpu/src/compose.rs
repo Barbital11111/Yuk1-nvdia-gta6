@@ -192,9 +192,7 @@ impl Composer {
 
 /// Select a legal float-sampled view of a display plane, preserving a typed
 /// resource's format. Typeless resources use the corresponding display type.
-/// A BGRX resource may be the scene, whose alpha the shader does not use.
-/// An overlay needs its alpha for the premultiplied blend.
-pub(crate) fn view(d: &D3D12_RESOURCE_DESC, opaque_scene: bool) -> Option<DXGI_FORMAT> {
+pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || d.DepthOrArraySize != 1
         || d.SampleDesc.Count != 1
@@ -207,8 +205,6 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC, opaque_scene: bool) -> Option<DXGI_F
         23 => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
         27 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
         90 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
-        92 if opaque_scene => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
-        88 | 93 if opaque_scene => Some(d.Format),
         10 | 11 | 13 | 24 | 26 | 28 | 29 | 31 | 67 | 87 | 91 => Some(d.Format),
         _ => None,
     }
@@ -224,45 +220,10 @@ mod tests {
             eprintln!("skipping display-plane readback: no D3D12 device");
             return;
         };
-        check_composite(host, DXGI_FORMAT_R8G8B8A8_UNORM);
-    }
-
-    #[test]
-    fn bgrx_scene_selects_typed_views_without_admitting_bgrx_overlay() {
-        let mut d = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 1,
-            Height: 1,
-            DepthOrArraySize: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        for (storage, expected) in [
-            (DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM),
-            (DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM),
-            (DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB),
-        ] {
-            d.Format = storage;
-            assert_eq!(view(&d, true), Some(expected));
-            assert_eq!(view(&d, false), None);
-        }
-        d.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-        assert_eq!(view(&d, true), None);
-    }
-
-    #[test]
-    #[ignore = "requires a D3D12 adapter supporting BGRX scene sampling"]
-    fn composes_bgrx_scene_with_rgba_overlay() {
-        let host = crate::host::host().expect("D3D12 device");
-        check_composite(host, DXGI_FORMAT_B8G8R8X8_UNORM);
-        check_composite(host, DXGI_FORMAT_B8G8R8X8_TYPELESS);
-    }
-
-    fn check_composite(host: &Host, base_format: DXGI_FORMAT) {
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        let mut compositor = Composer::for_device(&host.device, format, 0.0).unwrap();
+        let mut compositor = Composer::new(host, format).unwrap();
         let list = host.new_list().unwrap();
-        let texture = |width: u64, format: DXGI_FORMAT| -> ID3D12Resource {
+        let texture = |width: u64| -> ID3D12Resource {
             let mut resource = None;
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -297,20 +258,14 @@ mod tests {
         };
         // A half-red base at one resolution. The overlay at output resolution
         // contains transparent, half-opaque green and fully opaque blue pixels.
-        let base = texture(1, base_format);
-        let overlay = texture(3, format);
-        let output = texture(3, format);
+        let base = texture(1);
+        let overlay = texture(3);
+        let output = texture(3);
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let cmds = &list.list;
         unsafe {
-            let base_view = view(&base.GetDesc(), true).expect("sampled scene plane");
-            let base_rtv = D3D12_RENDER_TARGET_VIEW_DESC {
-                Format: base_view,
-                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            cmds.ClearRenderTargetView(host.rtv(Some(&base), Some(&base_rtv)), &[0.5, 0.0, 0.0, 1.0], None);
+            cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
             let overlay_rtv = host.rtv(Some(&overlay), None);
             let colors = [
                 [0.0, 0.0, 0.0, 0.0],
@@ -335,7 +290,7 @@ mod tests {
                     host,
                     0,
                     cmds,
-                    [(&base, base_view), (&overlay, format)],
+                    [(&base, format), (&overlay, format)],
                     &output,
                     (3, 1),
                 )

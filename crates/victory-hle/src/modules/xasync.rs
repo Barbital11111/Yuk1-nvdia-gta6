@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
@@ -86,16 +86,9 @@ impl Task {
     }
 }
 
-struct PortEntry {
-    // Queue identity on a shared port. The weak reference prevents reuse
-    // of this identity without making an undispatched port own its queue.
-    owner: Weak<Queue>,
-    task: Task,
-}
-
 struct Port {
     mode: Mode,
-    tasks: Mutex<VecDeque<PortEntry>>,
+    tasks: Mutex<VecDeque<Task>>,
     ready: Condvar,
 }
 
@@ -123,12 +116,12 @@ impl Port {
         port
     }
 
-    fn submit(&self, owner: &Arc<Queue>, task: Task) {
+    fn submit(&self, task: Task) {
         match self.mode {
             Mode::Immediate => task.run(false),
             Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
-                lock(&self.tasks).push_back(PortEntry { owner: Arc::downgrade(owner), task });
+                lock(&self.tasks).push_back(task);
                 self.ready.notify_one();
             }
         }
@@ -137,7 +130,7 @@ impl Port {
     /// The next queued task, waiting up to `timeout_ms`, or until `ended`
     /// (checked whenever the port is woken) says no task will come.
     fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<Task> {
-        let waiting = |t: &mut VecDeque<PortEntry>| t.is_empty() && !ended();
+        let waiting = |t: &mut VecDeque<Task>| t.is_empty() && !ended();
         let tasks = lock(&self.tasks);
         let mut tasks = if timeout_ms == INFINITE {
             self.ready
@@ -150,22 +143,7 @@ impl Port {
                 .unwrap_or_else(|e| e.into_inner())
                 .0
         };
-        if ended() {
-            return None;
-        }
-        tasks.pop_front().map(|entry| entry.task)
-    }
-
-    fn remove_for(&self, owner: &Arc<Queue>) -> Vec<Task> {
-        let mut pending = Vec::new();
-        lock(&self.tasks).retain(|entry| {
-            if entry.owner.as_ptr() == Arc::as_ptr(owner) {
-                pending.push(entry.task);
-                return false;
-            }
-            true
-        });
-        pending
+        tasks.pop_front()
     }
 }
 
@@ -268,7 +246,7 @@ impl Queue {
     }
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(self, task);
+        self.ports[port as usize].submit(task);
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -423,7 +401,7 @@ pub fn XTaskQueueTerminate(
     };
     queue.terminated.store(true, Ordering::Release);
     for port in &queue.ports {
-        let pending = port.remove_for(&queue);
+        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
         // Dispatches waiting on this queue end: nothing more will come.
         // (Those of other queues on the port see theirs is open and wait
         // on.) After the lock above, so none misses both flag and wake.
@@ -1660,50 +1638,6 @@ mod tests {
             E_ABORT
         );
         XTaskQueueCloseHandle(q);
-    }
-
-    #[test]
-    fn terminating_a_composite_queue_leaves_its_source_work_queued() {
-        extern "system" fn flag(context: *mut c_void, canceled: bool) {
-            // SAFETY: the test keeps the flags alive through all dispatches.
-            let flag = unsafe { &*context.cast::<AtomicU32>() };
-            flag.store(if canceled { 2 } else { 1 }, Ordering::SeqCst);
-        }
-
-        let mut source = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(0, 0, &mut source), S_OK);
-        let mut work = std::ptr::null();
-        assert_eq!(XTaskQueueGetPort(source, WORK, &mut work), S_OK);
-        // A composite may share a single port for both work and completion.
-        let mut composite = std::ptr::null();
-        assert_eq!(XTaskQueueCreateComposite(work, work, &mut composite), S_OK);
-        let mut duplicate = std::ptr::null();
-        assert_eq!(XTaskQueueDuplicateHandle(composite, &mut duplicate), S_OK);
-
-        let source_work = AtomicU32::new(0);
-        let composite_work = AtomicU32::new(0);
-        let composite_completion = AtomicU32::new(0);
-        for (queue, port, observed) in [
-            (source, WORK, &source_work),
-            (composite, WORK, &composite_work),
-            (duplicate, COMPLETION, &composite_completion),
-        ] {
-            let context = std::ptr::from_ref(observed).cast_mut().cast();
-            assert_eq!(XTaskQueueSubmitDelayedCallback(queue, port, 0, context, Some(flag)), S_OK);
-        }
-
-        assert_eq!(XTaskQueueTerminate(duplicate, false, std::ptr::null_mut(), None), S_OK);
-        assert_eq!(composite_work.load(Ordering::SeqCst), 2);
-        assert_eq!(composite_completion.load(Ordering::SeqCst), 2);
-        assert_eq!(source_work.load(Ordering::SeqCst), 0);
-        assert!(!XTaskQueueDispatch(composite, WORK, 0));
-        assert_eq!(source_work.load(Ordering::SeqCst), 0);
-        assert!(XTaskQueueDispatch(source, WORK, 0));
-        assert_eq!(source_work.load(Ordering::SeqCst), 1);
-
-        XTaskQueueCloseHandle(duplicate);
-        XTaskQueueCloseHandle(composite);
-        XTaskQueueCloseHandle(source);
     }
 
     #[test]
