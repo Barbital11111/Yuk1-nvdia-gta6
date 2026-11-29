@@ -4462,7 +4462,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissLight, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4481,15 +4481,13 @@ impl State {
                 .unwrap_or(u32::MAX),
             _ => 0,
         };
-        // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels
-        // are of transparent surfaces (glass, foam, wakes on water) and the
-        // depth read is the opaque one behind them; outdoors on water that is
-        // the bottom, the reflected direction is wrong and the estimate dark
-        // (play session 2026-11-27: dark patches on the water around a boat).
-        let alpha_too = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
-        if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
-        {
+        let miss_light = if role == Role::Miss {
+            let alpha = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").unwrap_or_default();
+            MissLight::for_layer(layer, &alpha, crate::ambient::opaque_sky_bound())
+        } else {
+            MissLight::Estimate { missing_depth: None }
+        };
+        if miss_light == MissLight::Title {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }
@@ -4556,6 +4554,7 @@ impl State {
         let image = entry(ResourceType::Uav, at);
         let ray_slot = crate::ambient::ray_depth_slot(crate::ambient::opaque_ray_depth(), role, layer, &p.stages[0].shader.hash);
         let depth = match (role, ray_slot) {
+            (Role::Miss, _) if matches!(miss_light, MissLight::Bound(_)) => None,
             (Role::Resolve, _) => usual_depth(DEPTH).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
@@ -4594,19 +4593,9 @@ impl State {
             }),
             (Role::Radiance | Role::Air, _) => image,
         };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
-            once!(?role, "no stand-in for the indirect light: other tables");
-            if role == Role::Miss {
-                crate::ambient::note_miss(MissNote::NotReady);
-            }
-            return false;
-        };
-        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
-        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
-        // (32-bit) of the whole.
-        let sizes = match role {
+        // (32-bit) of the whole, or its own size for linear prepass depth.
+        let sizes = depth.zip(image).is_some_and(|((seen, _), (of, _))| match role {
             Role::Miss => {
                 use windows::Win32::Graphics::Dxgi::Common::{
                     DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT,
@@ -4624,7 +4613,22 @@ impl State {
                     && seen.Width <= of.Width * 4
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
+        });
+        let bound = miss_light.bound(sizes);
+        // A bound only reads the cells and the reflection image. Supply the
+        // image dimensions there and leave the depth descriptor table unset.
+        let depth = if bound.is_some() { image } else { depth };
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            once!(?role, "no stand-in for the indirect light: other tables");
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
+            return false;
         };
+        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
+        let format = if role == Role::Resolve { 42 } else { 26 };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let sizes = if bound.is_some() { of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D } else { sizes };
         if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
@@ -4639,6 +4643,7 @@ impl State {
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
             linear_depth: ray_slot.is_some(),
+            bound,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
