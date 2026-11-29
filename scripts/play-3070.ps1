@@ -2,6 +2,9 @@ param(
     [Parameter(Mandatory)][string]$Game,
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [ValidateRange(0, 3)][int]$MipDrop = 1,
+    # How much of the card's memory textures may use (50-97). Higher = less
+    # texture paging at the cost of room for everything else.
+    [ValidateRange(50, 97)][int]$Textures = 94,
     [int]$CardBuffersMB = 1024,
     [int]$CardWindowsMB = 512,
     [int]$Relay = 2,
@@ -69,7 +72,7 @@ $set = [ordered]@{
     VICTORY_CARD_BUFFERS_MB      = "$CardBuffersMB"
     VICTORY_CARD_WINDOWS_MB      = "$CardWindowsMB"
     VICTORY_TEXTURE_MIP_DROP     = "$MipDrop"
-    VICTORY_TEXTURE_ROOM_PERCENT = '94'
+    VICTORY_TEXTURE_ROOM_PERCENT = "$Textures"
     VICTORY_PAGE_POOL            = '1'
     VICTORY_LEVELS_ON_DEMAND     = '0'
 
@@ -319,7 +322,7 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $label = if ($Tag) { "$Tag-" } else { '' }
 $logPath = Join-Path $runsDir "3070-$label$stamp.log"
 
-Write-Host "=== victory-scarlett RTX 3070 8GB (release, $Console, MipDrop=$MipDrop, PagePool=1) ===" -ForegroundColor Green
+Write-Host "=== victory-scarlett RTX 3070 8GB (release, $Console, MipDrop=$MipDrop, Textures=$Textures%, PagePool=1) ===" -ForegroundColor Green
 Write-Host "Log: $logPath"
 $ErrorActionPreference = 'Continue'
 if ($Seconds -gt 0) {
