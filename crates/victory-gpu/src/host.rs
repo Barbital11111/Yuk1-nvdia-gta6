@@ -1339,6 +1339,13 @@ pub(crate) struct HostList {
     /// Left open and empty, as made or reset, for the title's next reset
     /// (`HostList::leave_open`): that reset finds nothing to undo.
     left_open: [std::sync::atomic::AtomicU64; 2],
+    /// The upscaling the list recorded for `crate::streamline` (an id, 0 for
+    /// none): taken at submission, when the library's work is recorded in
+    /// the same place the title's own upscaling would have been.
+    upscale: std::sync::atomic::AtomicU64,
+    /// The copy of the colour without the interface the list recorded for
+    /// frame generation (an id, 0 for none).
+    hudless: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -3082,7 +3089,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
@@ -4586,6 +4593,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+                upscale: std::sync::atomic::AtomicU64::new(0),
+                hudless: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6749,6 +6758,32 @@ impl Host {
 }
 
 impl HostList {
+    /// The list recorded upscaling `id` (`crate::streamline`).
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.upscale.store(id, Ordering::Relaxed);
+    }
+
+    /// The upscaling the list recorded, taken (0 for none).
+    pub(crate) fn take_upscale(&self) -> u64 {
+        self.upscale.swap(0, Ordering::Relaxed)
+    }
+
+    /// The list recorded copy `id` of the colour without the interface
+    /// (`crate::streamline`, frame generation).
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    /// The copy the list recorded (0 for none).
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hudless`], taken.
+    pub(crate) fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -10057,7 +10092,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -10811,6 +10846,14 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Lets the swap chain and what presents with it go, once everything
+    /// sent has run (before Streamline is shut down; nothing presents
+    /// afterwards, `crate::streamline`).
+    pub(crate) fn drop_presenter(&self) {
+        settle_now(WHY_SYNC);
+        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn presenter(
@@ -12356,3 +12399,55 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// Own memory from which a card counts as one of its own, not an integrated
+/// GPU (`pick_adapter`).
+pub(crate) const CARD_MEMORY: u64 = 2 << 30;
+
+/// The adapter the host would use for shaders: the first one that shows a
+/// monitor and has memory of its own, else the largest, else none. `named`
+/// (from `VICTORY_ADAPTER`) wins if its name contains it, compared without
+/// case. Gives the adapter, its name, and its own memory.
+pub(crate) fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let monitor = adapter.EnumOutputs(0).is_ok();
+            all.push((
+                adapter,
+                String::from_utf16_lossy(&desc.Description[..len]),
+                desc.DedicatedVideoMemory as u64,
+                monitor,
+            ));
+        }
+        pick_adapter(all, std::env::var("VICTORY_ADAPTER").ok().as_deref())
+    }
+}
+
+/// [`hardware_adapter`]'s pick among the cards it found.
+fn pick_adapter<A>(all: Vec<(A, String, u64, bool)>, named: Option<&str>) -> Option<(A, String, u64)> {
+    let named = named.map(str::trim).filter(|n| !n.is_empty()).map(str::to_lowercase);
+    let mut shown: Option<(A, String, u64)> = None;
+    let mut best: Option<(A, String, u64)> = None;
+    for (adapter, name, own, monitor) in all {
+        if let Some(n) = &named
+            && name.to_lowercase().contains(n.as_str())
+        {
+            return Some((adapter, name, own));
+        }
+        if monitor && own >= CARD_MEMORY && shown.is_none() {
+            shown = Some((adapter, name, own));
+        } else if best.as_ref().is_none_or(|b| own > b.2) {
+            best = Some((adapter, name, own));
+        }
+    }
+    shown.or(best)
+}

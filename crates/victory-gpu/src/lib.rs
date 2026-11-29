@@ -51,6 +51,8 @@ mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the 
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+mod external;
+pub mod streamline; // NVIDIA Streamline: DLSS super resolution and frame generation (VICTORY_DLSS, VICTORY_FRAMEGEN)
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

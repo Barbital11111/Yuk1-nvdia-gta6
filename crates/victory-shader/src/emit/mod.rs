@@ -4406,3 +4406,4 @@ mod barycentric_tests {
         validate(&shader);
     }
 }
+

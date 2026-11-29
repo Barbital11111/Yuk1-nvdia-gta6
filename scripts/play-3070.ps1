@@ -25,6 +25,11 @@ param(
     [double]$Ambient = 0.8,
     [double]$AmbientAir = 1.5,
     [switch]$Prewarm,
+    [switch]$DLSS,
+    [ValidateSet('', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$DLSSMode = '',
+    [ValidateSet('', 'default', 'j', 'k', 'l', 'm')][string]$DLSSTune = '',
+    [switch]$FrameGen,
+    [string]$StreamlineDir = '',
     [string]$Tag = '',
     [string]$Extra = '',
     [int]$Seconds = 0,
@@ -264,6 +269,33 @@ if (-not $NoWaterFix) {
 }
 
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
+
+# DLSS (NVIDIA Streamline): the title's FidelityFX upscaling is done by DLSS
+# instead, in the same place of the same command list. The DLLs are not in
+# this repository: scripts\get-nvidia-sdks.ps1 fetches them into
+# nvidia-sdk\Streamline\bin\x64 (or point -StreamlineDir at your own).
+if ($DLSS -or $FrameGen) {
+    $dir = if ($StreamlineDir) { $StreamlineDir } else { Join-Path $root 'nvidia-sdk\Streamline\bin\x64' }
+    if (-not (Test-Path -LiteralPath (Join-Path $dir 'sl.interposer.dll'))) {
+        Write-Host "DLSS: no sl.interposer.dll under $dir - run scripts\get-nvidia-sdks.ps1 first; the title's own upscaling will be used" -ForegroundColor Yellow
+    }
+    $set.VICTORY_STREAMLINE_DIR = $dir
+}
+if ($DLSS) {
+    $set.VICTORY_DLSS = '1'
+    if ($DLSSMode) { $set.VICTORY_DLSS_MODE = $DLSSMode }
+    if ($DLSSTune) { $set.VICTORY_DLSS_PRESET = $DLSSTune }
+}
+if ($FrameGen) {
+    # Frame generation runs on the submission line: it needs VICTORY_THIN or
+    # the async submit path, so turn the latter on with it.
+    $set.VICTORY_FRAMEGEN = '1'
+    if (-not $set.ContainsKey('VICTORY_ASYNC_SUBMIT')) { $set.VICTORY_ASYNC_SUBMIT = '1' }
+}
+foreach ($k in @('VICTORY_STREAMLINE_DIR', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN')) {
+    if ($set.ContainsKey($k)) { Set-Item -Path "Env:$k" -Value $set[$k] }
+}
+if ($DLSS -or $FrameGen) { Write-Host ("DLSS: {0} dir={1}" -f ($set.VICTORY_DLSS -eq '1'), $set.VICTORY_STREAMLINE_DIR) }
 
 # Lab: extra switches for one experiment, "K=V;K2=V2"
 if ($Extra) {

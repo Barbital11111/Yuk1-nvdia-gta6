@@ -16,6 +16,7 @@ pub mod audio;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
+pub mod fidelityfx; // the title's FidelityFX upscaling, which VICTORY_DLSS replaces with DLSS
 /// Portable partitioned convolution for the Windows/Xbox audio DSP.
 pub(crate) mod dsp_convolve;
 #[cfg(windows)]
