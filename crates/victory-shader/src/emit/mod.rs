@@ -1509,10 +1509,12 @@ fn paired(
     lower::with_paired_lanes(|| emit_program_plain(c, native, p, &st, io, res))
 }
 
-/// Which programs get the branches that close or leave their loops taken by each host wave
-/// together where cross-lane code depends on the wave ([`emit_program`]):
-/// - unset or `1`: console wave64 compute programs on a host of 32-lane waves;
-/// - `2`: every compute program;
+/// Which programs get the branches taken by each host wave together where cross-lane code
+/// depends on the wave ([`emit_program`]):
+/// - unset or `3`: console wave64 compute programs on a host of 32-lane waves, every branch
+///   whose condition is the wave's own ([`lower::all_branches`]);
+/// - `1`: those programs, only the branches that close or leave their loops;
+/// - `2`: every compute program (same branch set as unset);
 /// - `0`: none, as before.
 fn loops_wave(native: &NativeProgram) -> bool {
     if native.stage != HwStage::Cs {
@@ -1558,31 +1560,68 @@ fn emit_program(
         return first;
     }
     let needs = lower::take_needs();
-    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-        emit_program_plain(c, native, p, &st, io, &res)
-    });
     let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-    match again {
-        Ok((shader, Some(w))) if w <= *wave => {
-            if why {
-                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
+    // The loop branches first, then the branches the last attempt still wanted every lane at
+    // ([`lower::take_needs`]): a traversal program's per-ray loop leaves lanes behind inside
+    // the loop as well, and the wave-wide branch that refuses is one of those. Each round
+    // widens what the round before asked for, and the first translation that needs no wider
+    // waves is the one given.
+    let mut set = match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+        // The branches that only close or leave a loop are not enough for a traversal program:
+        // its per-ray loop leaves lanes behind inside the loop, and the wave-wide branch that
+        // refuses stands there. Every branch whose condition is the wave's own is widened
+        // unless asked for the narrower set.
+        Some("1") => loops.clone(),
+        _ => lower::all_branches(p, st),
+    };
+    let mut what = String::new();
+    for round in 0..=4 {
+        let again = structure::structure_wide_host(p, &st.wide, &set).and_then(|st| {
+            let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            emit_program_plain(c, native, p, &st, io, &res)
+        });
+        match again {
+            Ok((shader, Some(w))) if w <= *wave => {
+                if why {
+                    eprintln!(
+                        "WAVE-LOOPS {} branches taken by each host wave together ({} of them \
+                         where an attempt still wanted every lane)",
+                        set.len(),
+                        set.len() - loops.len()
+                    );
+                }
+                lower::take_needs();
+                return Ok((shader, Some(w)));
             }
-            lower::take_needs();
-            Ok((shader, Some(w)))
-        }
-        other => {
-            if why {
-                let what = match &other {
+            other => {
+                what = match &other {
                     Ok((_, w)) => format!("wave {w:?}"),
                     Err(e) => e.to_string(),
                 };
-                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
+                let grew: Vec<usize> = lower::take_needs()
+                    .into_iter()
+                    .filter(|b| !set.contains(b))
+                    .take(256)
+                    .collect();
+                if grew.is_empty() {
+                    break;
+                }
+                if why {
+                    eprintln!(
+                        "WAVE-LOOPS round {round}: {} branches, {what}; widening {} more",
+                        set.len(),
+                        grew.len()
+                    );
+                }
+                set.extend(grew);
             }
-            lower::set_needs(needs);
-            first
         }
     }
+    if why {
+        eprintln!("WAVE-LOOPS not taken ({} branches): {what}", set.len());
+    }
+    lower::set_needs(needs);
+    first
 }
 
 /// The translated program, and the wave size it requires of the host.

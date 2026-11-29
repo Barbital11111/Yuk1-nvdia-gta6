@@ -770,6 +770,20 @@ pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
     out
 }
 
+/// (`VICTORY_LOOPS_WAVE=3`) Every branch the wave can take together: the whole program in the
+/// console's lockstep form, where a wave-wide branch stands after lanes have left a per-ray
+/// loop as well as at the loop's own closing branch.
+pub(super) fn all_branches(p: &Program, st: &Structured) -> HashSet<usize> {
+    // Only the branches whose condition is the wave's own ([`Structured::wave_any`]): widening a
+    // branch on a scalar condition would ask for a wave-wide value that condition never had.
+    (0..p.blocks.len())
+        .filter(|&b| {
+            !st.wide.contains(&b)
+                && matches!(st.exits[b], LaneExit::Branch { .. })
+                && st.wave_any.get(b).copied().flatten().is_some()
+        })
+        .collect()
+}
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
