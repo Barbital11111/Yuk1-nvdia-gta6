@@ -2834,6 +2834,12 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                if !compute {
+                    // DLSS is given a sub-pixel offset of our making (`VICTORY_DLSS_JITTER_SELF`):
+                    // the picture's own projection moves by it here, and the same offset is
+                    // what the upscaling is told, so the history lines up with the frame.
+                    crate::streamline::jitter_root_constants(values);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     self.user.clear();

@@ -249,8 +249,28 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        // Who asked: the close button and Alt+F4 come as SC_CLOSE with the
+        // key or click that asked in lparam or in the low bits of wparam;
+        // `PostMessage(.., WM_SYSCOMMAND, SC_CLOSE, 0)` from anything else
+        // arrives with neither. Say so before the title goes (run 219: the
+        // window disappeared by itself nine and ten minutes into two runs).
+        let mut point = windows_sys::Win32::Foundation::POINT::default();
+        let cursor = unsafe { wm::GetCursorPos(&raw mut point) } != 0;
+        tracing::warn!(
+            wparam,
+            lparam,
+            cursor = cursor.to_string(),
+            x = point.x,
+            y = point.y,
+            foreground = unsafe { wm::GetForegroundWindow() } == hwnd,
+            "window: SC_CLOSE (the title is ended: who asked is in wparam/lparam)"
+        );
         end_title("window closed", Box::new(|| {}));
         return 0;
+    }
+    // The rest of the ways a window ends, for the same reason.
+    if matches!(message, 0x0010 /* WM_CLOSE */ | 0x0002 /* WM_DESTROY */ | 0x0011 /* WM_QUERYENDSESSION */ | 0x0016 /* WM_ENDSESSION */) {
+        tracing::warn!(message, wparam, lparam, "window: a message that ends the window");
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The

@@ -40,6 +40,90 @@ const PARAMETER: u32 = 6;
 // Description types.
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
+const QUERY_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
+const QUERY_JITTER_OFFSET: u64 = 0x0001_0005;
+
+/// FSR's jitter sequence length for a render and a display width
+/// (`ffx_upscale.h`'s formula: 3840 wide to 3840 gives 8, 1280 to 3840 gives
+/// 72).
+fn jitter_phase_count(render_width: u32, display_width: u32) -> i32 {
+    let ratio = display_width as f32 / render_width as f32;
+    (8.0 * ratio.powf(2.0)) as i32
+}
+
+/// The Halton sequence FSR jitters with.
+fn halton(index: i32, base: i32) -> f32 {
+    let (mut f, mut result, mut i) = (1.0f32, 0.0f32, index);
+    while i > 0 {
+        f /= base as f32;
+        result += f * (i % base) as f32;
+        i = (i as f32 / base as f32).floor() as i32;
+    }
+    result
+}
+
+/// FSR's jitter offset at `index` of a sequence of `phase_count`, in pixels.
+fn jitter_offset(index: i32, phase_count: i32) -> (f32, f32) {
+    let n = index.rem_euclid(phase_count) + 1;
+    (halton(n, 2) - 0.5, halton(n, 3) - 0.5)
+}
+
+/// Answers the queries that need no upscaler and that the title's own DLL
+/// cannot answer for a context of ours: its jitter sequence.
+///
+/// # Safety
+///
+/// `desc` is a valid description of the type its header names, with valid
+/// output pointers.
+unsafe fn answer_query(desc: *mut Header) -> Option<u32> {
+    match unsafe { (*desc).kind } {
+        QUERY_JITTER_PHASE_COUNT => {
+            #[repr(C)]
+            struct Q {
+                header: Header,
+                render_width: u32,
+                display_width: u32,
+                out: *mut i32,
+            }
+            // SAFETY: a description of this type.
+            let q = unsafe { &*desc.cast::<Q>() };
+            if q.out.is_null() || q.render_width == 0 {
+                return Some(PARAMETER);
+            }
+            // SAFETY: the title's output.
+            unsafe { *q.out = jitter_phase_count(q.render_width, q.display_width) };
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "FidelityFX: the title's jitter sequence length is ours render={} display={}",
+                    q.render_width,
+                    q.display_width
+                );
+            });
+            Some(OK)
+        }
+        QUERY_JITTER_OFFSET => {
+            #[repr(C)]
+            struct Q {
+                header: Header,
+                index: i32,
+                phase_count: i32,
+                x: *mut f32,
+                y: *mut f32,
+            }
+            // SAFETY: a description of this type.
+            let q = unsafe { &*desc.cast::<Q>() };
+            if q.x.is_null() || q.y.is_null() || q.phase_count <= 0 {
+                return Some(PARAMETER);
+            }
+            let (x, y) = jitter_offset(q.index, q.phase_count);
+            // SAFETY: the title's outputs.
+            unsafe { (*q.x, *q.y) = (x, y) };
+            Some(OK)
+        }
+        _ => None,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -280,13 +364,17 @@ extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(query) = original(3) else { return PARAMETER };
     if !desc.is_null() {
+        // SAFETY: the title passes a description of the type its header names.
+        if let Some(code) = unsafe { answer_query(desc) } {
+            return code;
+        }
         // SAFETY: the title passes a description.
         let kind = unsafe { (*desc).kind };
         static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&kind) && seen.len() < 32 {
             seen.push(kind);
-            tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX: the title asks a query of this kind (answered by its own DLL)");
+            tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX: the title asks a query of this kind");
         }
     }
     // SAFETY: the title's own function, with its arguments.

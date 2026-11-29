@@ -1045,6 +1045,132 @@ fn load(path: &Path) -> Result<Sl, String> {
     })
 }
 
+/// The frame's sub-pixel offset: the two `f32` bits of the offset in render
+/// pixels, and of the same offset in clip space.
+///
+/// The title names no jitter of its own: its FidelityFX upscaler makes one
+/// inside the API we stand in for (`jitter=[-0.0, -0.0]` in every dispatch of
+/// 2026-11-29), so DLSS is handed a history of frames that never moved within a
+/// pixel and cannot tell detail from aliasing. We pick the offset, the title's
+/// own draws move by it (`jitter_root_constants`), and the same offset is what
+/// DLSS is told. `VICTORY_DLSS_JITTER_SELF=1` asks for it, off by default now that the title jitters with the sequence we answer.
+static PIXEL_JITTER: AtomicU64 = AtomicU64::new(0);
+static CLIP_JITTER: AtomicU64 = AtomicU64::new(0);
+static JITTER_MOVING: AtomicBool = AtomicBool::new(false);
+/// The aspect the frame is drawn with (`f32` bits, 0 = not known yet).
+static MAIN_ASPECT: AtomicU32 = AtomicU32::new(0);
+/// How many of the title's projection matrices the draws found and moved.
+pub(crate) static JITTERED_PROJECTIONS: AtomicU64 = AtomicU64::new(0);
+/// The index into the Halton sequence the next frame's offset is taken from.
+static JITTER_FRAME: AtomicU64 = AtomicU64::new(1);
+
+fn self_jitter_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DLSS_JITTER_SELF").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The `index`th point of the Halton sequence in `base`, in `0..1`.
+fn halton(mut index: u64, base: u64) -> f32 {
+    let (mut f, mut sum) = (1.0 / base as f32, 0.0);
+    while index > 0 {
+        f /= base as f32;
+        sum += f * (index % base) as f32;
+        index /= base;
+    }
+    sum
+}
+
+fn two_floats(bits: u64) -> [f32; 2] {
+    [f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32)]
+}
+
+fn bits_of(pair: [f32; 2]) -> u64 {
+    (u64::from(pair[0].to_bits()) << 32) | u64::from(pair[1].to_bits())
+}
+
+/// The offset in render pixels that the draws of the frame being upscaled were
+/// made with.
+pub(crate) fn self_jitter() -> [f32; 2] {
+    two_floats(PIXEL_JITTER.load(Relaxed))
+}
+
+/// Picks the offset the next frame's draws move by, from `render`.
+fn advance_self_jitter(render: [u32; 2]) {
+    if !self_jitter_on() {
+        JITTER_MOVING.store(false, Release);
+        return;
+    }
+    let index = JITTER_FRAME.fetch_add(1, Relaxed);
+    let pixels = [halton(index, 2) - 0.5, halton(index, 3) - 0.5];
+    // Clip space: `+x` to the right, `+y` down as D3D's own TAA takes it. Half a
+    // pixel either way is a thousandth of the picture, and a sign that is the
+    // wrong way round only costs the offset its purpose, not the frame.
+    let clip = [
+        2.0 * pixels[0] / render[0].max(1) as f32,
+        -2.0 * pixels[1] / render[1].max(1) as f32,
+    ];
+    PIXEL_JITTER.store(bits_of(pixels), Relaxed);
+    CLIP_JITTER.store(bits_of(clip), Relaxed);
+    MAIN_ASPECT.store((render[0].max(1) as f32 / render[1].max(1) as f32).to_bits(), Relaxed);
+    JITTER_MOVING.store(true, Release);
+}
+
+/// Whether the draws of the frame are moved by an offset of ours.
+pub(crate) fn jitter_moving() -> bool {
+    JITTER_MOVING.load(Acquire)
+}
+
+/// `values`, the title's root 32-bit constants, with the projection among them
+/// moved by the frame's offset: the number of matrices found and moved.
+///
+/// The projection is read in either layout titles write: rows as stored of a
+/// row-vector matrix (`w` in the last column of the third row, so `z` reaches
+/// `x/y` through the start of that row), or the transposed form graphics APIs
+/// take (`z` reaches `x/y` through the third column). Either way `x/y` gains the
+/// offset times the coefficient `z` has in `w`, so the whole draw lands half a
+/// pixel to the side whatever depth it has. Only the projection whose aspect is
+/// this frame's is moved: shadow and probe views keep their own pixels.
+pub(crate) fn jitter_root_constants(values: &mut [u32]) -> usize {
+    if !jitter_moving() || values.len() < 16 {
+        return 0;
+    }
+    let clip = two_floats(CLIP_JITTER.load(Relaxed));
+    let aspect = f32::from_bits(MAIN_ASPECT.load(Relaxed));
+    for at in 0..=values.len() - 16 {
+        let m: [f32; 16] = std::array::from_fn(|i| f32::from_bits(values[at + i]));
+        let (x, y) = (m[0].abs(), m[5].abs());
+        // The two scales a perspective projection has, and no shear beside them.
+        if !(0.05..50.0).contains(&x) || !(0.05..50.0).contains(&y) {
+            continue;
+        }
+        if m[1].abs() > 1e-4 || m[2].abs() > 1e-4 || m[3].abs() > 1e-4 {
+            continue;
+        }
+        if m[4].abs() > 1e-4 || m[6].abs() > 1e-4 || m[7].abs() > 1e-4 {
+            continue;
+        }
+        if m[12].abs() > 1e-4 || m[13].abs() > 1e-4 || m[15].abs() > 1e-4 || m[10].abs() > 2.0 {
+            continue;
+        }
+        // The picture's own camera: its `x/y` scales differ by the aspect it has.
+        if aspect > 0.0 && (x / y - 1.0 / aspect).abs() > 0.02 {
+            continue;
+        }
+        if (m[11] - 1.0).abs() < 1e-3 && m[14].abs() > 1e-6 {
+            values[at + 8] = (m[8] + clip[0] * m[14]).to_bits();
+            values[at + 9] = (m[9] + clip[1] * m[14]).to_bits();
+        } else if (m[14] - 1.0).abs() < 1e-3 && m[11].abs() > 1e-6 {
+            values[at + 2] = (m[2] + clip[0] * m[11]).to_bits();
+            values[at + 6] = (m[6] + clip[1] * m[11]).to_bits();
+        } else {
+            continue;
+        }
+        JITTERED_PROJECTIONS.fetch_add(1, Relaxed);
+        return 1;
+    }
+    0
+}
+
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
@@ -1521,6 +1647,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             display_motion_vectors = camera.display_motion_vectors(),
             jitter = ?recorded.jitter,
             mvec_scale = ?recorded.mvec_scale,
+            projections_moved = JITTERED_PROJECTIONS.load(Relaxed),
             near = camera.near,
             far = camera.far,
             fov = camera.fov_y,
@@ -1658,7 +1785,15 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // The offset the frame's draws were made with (`jitter_root_constants`), and
+    // the planes named in order: the title's depth is inverted, so it fills the
+    // far plane into the near slot, and the projection is built from these.
+    let mut naming = camera.planes_in_order();
+    if self_jitter_on() {
+        naming.jitter = self_jitter();
+    }
+    let constants = naming.constants(plan.asked.jitter, plan.asked.mvec);
+    advance_self_jitter(camera.render);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
