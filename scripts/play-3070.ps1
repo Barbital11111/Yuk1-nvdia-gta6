@@ -290,10 +290,10 @@ if ($FrameGen) {
     # Frame generation runs on the submission line: it needs VICTORY_THIN or
     # the async submit path, so turn the latter on with it.
     $set.VICTORY_FRAMEGEN = '1'
-    if (-not $set.ContainsKey('VICTORY_ASYNC_SUBMIT')) { $set.VICTORY_ASYNC_SUBMIT = '1' }
+    if (-not $set.Contains('VICTORY_ASYNC_SUBMIT')) { $set.VICTORY_ASYNC_SUBMIT = '1' }
 }
 foreach ($k in @('VICTORY_STREAMLINE_DIR', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN')) {
-    if ($set.ContainsKey($k)) { Set-Item -Path "Env:$k" -Value $set[$k] }
+    if ($set.Contains($k)) { Set-Item -Path "Env:$k" -Value $set[$k] }
 }
 if ($DLSS -or $FrameGen) { Write-Host ("DLSS: {0} dir={1}" -f ($set.VICTORY_DLSS -eq '1'), $set.VICTORY_STREAMLINE_DIR) }
 

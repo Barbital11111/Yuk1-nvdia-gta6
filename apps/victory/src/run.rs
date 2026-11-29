@@ -62,6 +62,32 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
+    // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`):
+    // Streamline is loaded before anything of the title or the host GPU, and
+    // fails soft: with none of it available the title's own FidelityFX
+    // upscaling stays in place.
+    match victory_gpu::streamline::Asked::from_env() {
+        Ok(mut asked) => {
+            asked.series_s = matches!(console, Console::SeriesS);
+            if asked.fit_console() {
+                println!("upscaling      no DLAA on Series S: the game's 1280x720 (quality) instead");
+            }
+            let available = victory_gpu::streamline::init(&asked);
+            for line in victory_gpu::streamline::notice_at_start() {
+                println!("upscaling      {line}");
+            }
+            if asked.any() {
+                println!(
+                    "upscaling      DLSS {}, frame generation {} ({}), mode {}",
+                    if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+                    if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+                    asked.dir.display(),
+                    asked.mode.name(),
+                );
+            }
+        }
+        Err(e) => println!("upscaling      DLSS: {e}"),
+    }
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
