@@ -109,6 +109,23 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
 
+/// The opaque prepass in this layout writes view-space metres at the rays'
+/// own resolution. Its full-size depth at s0+1000 belongs to water.
+pub(crate) fn ray_depth_slot(enabled: bool, role: Role, layer: u32, shader: &str) -> Option<(u8, u32)> {
+    (enabled && role == Role::Miss && layer == MISS_OPAQUE && shader == "06bb6e728c7c99bf").then_some((1, 96))
+}
+
+pub(crate) fn ray_depth_view(depth: &D3D12_RESOURCE_DESC, image: &D3D12_RESOURCE_DESC) -> bool {
+    depth.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && depth.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT
+        && (depth.Width, depth.Height) == (image.Width, image.Height)
+}
+
+pub(crate) fn opaque_ray_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| specular().is_some() && crate::switch::on("VICTORY_OPAQUE_RAY_DEPTH"))
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
     Off,
@@ -208,6 +225,11 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
     float z = min(near / max(d, 1e-7), 1000.0);
+#if defined(OPAQUE_RAY_DEPTH) && (defined(PLACE) || defined(GATHER) || defined(REFLECT))
+    // A zero near plane selects the prepass's linear depth. Zero there
+    // means no receiver; the reflected-light pass already skips the sky.
+    if (near == 0.0) z = d > 0.0 && isfinite(d) ? min(d, 1000.0) : 1000.0;
+#endif
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
@@ -461,10 +483,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>, ray_depth: bool) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let options = if ray_depth { "#define OPAQUE_RAY_DEPTH\n" } else { "" };
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("{options}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -504,7 +527,7 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        make(&host.device, |bytes| host.uav_buffer(bytes), opaque_ray_depth())
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -532,6 +555,7 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    pub(crate) linear_depth: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -660,7 +684,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    let near = if views.linear_depth { 0.0 } else { 0.1 };
+    let floats = [level, constant, strength, radius, near, 0.45];
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
@@ -749,12 +774,34 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
     }
 
+    #[test]
+    fn only_the_opted_in_opaque_miss_uses_prepass_metres() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS};
+        let shader = "06bb6e728c7c99bf";
+        assert_eq!(ray_depth_slot(false, Role::Miss, MISS_OPAQUE, shader), None);
+        assert_eq!(ray_depth_slot(true, Role::Miss, MISS_OPAQUE, shader), Some((1, 96)));
+        assert_eq!(ray_depth_slot(true, Role::Miss, MISS_ALPHA, shader), None);
+        assert_eq!(ray_depth_slot(true, Role::Miss, 2, shader), None);
+        assert_eq!(ray_depth_slot(true, Role::Resolve, MISS_OPAQUE, shader), None);
+        assert_eq!(ray_depth_slot(true, Role::Miss, MISS_OPAQUE, "another layout"), None);
+        let ray = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1280, Height: 720,
+            Format: DXGI_FORMAT_R32_FLOAT, ..Default::default()
+        };
+        assert!(ray_depth_view(&ray, &ray));
+        assert!(!ray_depth_view(&D3D12_RESOURCE_DESC { Width: 2560, Height: 1440, ..ray }, &ray));
+        assert!(!ray_depth_view(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ..ray }, &ray));
+        assert!(!ray_depth_view(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..ray }, &ray));
+    }
+
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        for ray_depth in [false, true] {
+            make(&host.device, |bytes| host.uav_buffer(bytes), ray_depth).expect("the passes");
+        }
     }
 }

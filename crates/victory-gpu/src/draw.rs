@@ -4554,12 +4554,16 @@ impl State {
             Role::Miss => MISS_LIGHT,
         };
         let image = entry(ResourceType::Uav, at);
-        let depth = match role {
-            Role::Resolve => usual_depth(DEPTH).or_else(|| {
+        let ray_slot = crate::ambient::ray_depth_slot(crate::ambient::opaque_ray_depth(), role, layer, &p.stages[0].shader.hash);
+        let depth = match (role, ray_slot) {
+            (Role::Resolve, _) => usual_depth(DEPTH).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
-            Role::Miss => usual_depth(MISS_DEPTH)
+            (Role::Miss, Some(slot)) => usual_depth(slot).filter(|(d, _)| {
+                image.as_ref().is_some_and(|(i, _)| crate::ambient::ray_depth_view(d, i))
+            }),
+            (Role::Miss, None) => usual_depth(MISS_DEPTH)
                 .filter(|(d, _)| {
                     image.as_ref().is_some_and(|(i, _)| {
                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
@@ -4588,7 +4592,7 @@ impl State {
                         })
                 })
             }),
-            Role::Radiance | Role::Air => image,
+            (Role::Radiance | Role::Air, _) => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4634,6 +4638,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            linear_depth: ray_slot.is_some(),
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
