@@ -1945,13 +1945,13 @@ fn record_twin_copy(
         (&twin.colour.texture, depth)
     };
     crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
-    // shortcut: the depth plane's twin is not given the plane (that is a
+    // For incompatible depth/twin footprints the twin is not given the plane (that is a
     // pass the other way: the plane read by a shader, the twin as its
     // target). The twin then lacks what draws and clears wrote to the
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test, run 29), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.plane.is_some() && !twin.copy_d32 {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let Some(through) = &twin.through else {
@@ -1959,21 +1959,29 @@ fn record_twin_copy(
         unsafe { list.CopyResource(to, from) };
         return;
     };
-    // A stencil plane and its twin: each mip and slice of the plane goes
-    // into the buffer, laid out as the host lays the plane out for copies,
-    // and from the buffer into the other texture, whole subresources both
-    // times. In the depth texture the stencil plane's subresources follow
-    // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
     let of = unsafe { depth.GetDesc() };
     let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+    copy_twin_plane(list, depth, &twin.colour.texture, through, planes, planes, colour);
+    if twin.copy_d32 && let Some(plane) = &twin.plane {
+        copy_twin_plane(list, depth, &plane.texture, through, 0, planes, colour);
+    }
+}
+
+/// Copies whole subresources in either direction without changing the bound
+/// pipeline. D32 and its float twin have the same four bytes per texel.
+fn copy_twin_plane(
+    list: &ID3D12GraphicsCommandList, depth: &ID3D12Resource, twin: &ID3D12Resource,
+    through: &ID3D12Resource, first: u32, planes: u32, colour: bool,
+) {
+    let Some(host) = host() else { return };
+    let of = unsafe { depth.GetDesc() };
+    let (from, to) = if colour { (depth, twin) } else { (twin, depth) };
     let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
     // SAFETY: a plain query writing `planes` footprints.
     unsafe {
         host.device.GetCopyableFootprints(
             &of,
-            planes,
+            first,
             planes,
             0,
             Some(rows.as_mut_ptr()),
@@ -1982,7 +1990,7 @@ fn record_twin_copy(
             None,
         );
     }
-    let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
+    let (first_from, first_to) = if colour { (first, 0) } else { (0, first) };
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -7150,7 +7158,7 @@ impl HostList {
         // still recording the title's commands cannot take. This use sees
         // the plane as it was; the pass runs when the list closes
         // (`twins_to_depth`). Counted.
-        if copy && !colour && twin.plane.is_some() {
+        if copy && !colour && twin.plane.is_some() && !twin.copy_d32 {
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
             self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).push((depth.clone(), twin.clone()));
             // (Fox T, `VICTORY_PLANE_NOW`) The pass is recorded before the
@@ -7228,7 +7236,13 @@ impl HostList {
         };
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
+        if twin.copy_d32 && let Some(plane) = &twin.plane {
+            self.settle(plane, if colour { COPY_DEST } else { COPY_SOURCE });
+        }
         record_twin_copy(&self.list, &depth.texture, twin, colour);
+        if twin.copy_d32 && let Some(plane) = &twin.plane {
+            self.settle(plane, UNORDERED_ACCESS);
+        }
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
 
@@ -7260,7 +7274,9 @@ impl HostList {
             }
             // Nothing of the title's is recorded after this: the pass may
             // leave its own pipeline and target set.
-            self.pass_plane(depth, twin);
+            if !twin.copy_d32 {
+                self.pass_plane(depth, twin);
+            }
             self.settle(depth, SHADER_RESOURCE);
         }
     }
@@ -7344,7 +7360,9 @@ impl HostList {
             } else {
                 (&twin.colour, depth)
             };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+            let plane = twin.plane.as_ref().filter(|_| twin.copy_d32)
+                .map(|p| (p, if *colour { COPY_DEST } else { COPY_SOURCE }));
+            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)].into_iter().chain(plane) {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
                 let real = texture.state.load(Ordering::Relaxed);
                 copying.insert(key, state);

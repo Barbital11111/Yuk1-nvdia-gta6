@@ -404,8 +404,8 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
 /// the title's tiled lighting writes each pixel's material class into
 /// the depth plane and masks into the stencil plane, then draws each class
 /// with the depth test "equal"): the stencil plane's is copied through a
-/// buffer, the depth plane's is drawn into the plane by a pass of ours
-/// (`HostList::pass_plane`). Unordered access views of a multisampled
+/// buffer. A D32 plane can use that buffer too; incompatible layouts use
+/// the depth-writing pass (`HostList::pass_plane`). Unordered access views of a multisampled
 /// texture stay null.
 #[cfg(windows)]
 pub(crate) struct Twin {
@@ -425,6 +425,8 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// D32S8 exposes an R32 copy footprint compatible with the R32 depth twin.
+    pub(crate) copy_d32: bool,
 }
 
 #[cfg(windows)]
@@ -573,6 +575,12 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
+    static NO_PLANE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let no_plane = *NO_PLANE
+        .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "nodepth"));
+    static D32_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let copy_d32 = !no_plane && typeless == 19 && !(118..=120).contains(&desc.format)
+        && *D32_SYNC.get_or_init(|| std::env::var_os("VICTORY_D32_PLANE_SYNC").is_none_or(|v| v != "0"));
     let through = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
@@ -591,6 +599,14 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
+        if copy_d32 {
+            let mut depth_bytes = 0;
+            // The two planes share staging space and are copied successively.
+            unsafe {
+                host.device.GetCopyableFootprints(&of, 0, planes, 0, None, None, None, Some(&mut depth_bytes));
+            }
+            bytes = bytes.max(depth_bytes);
+        }
         let Some(buffer) = host.uav_buffer(bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
@@ -602,9 +618,6 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    static NO_PLANE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let no_plane = *NO_PLANE
-        .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "nodepth"));
     let plane = if stencil && !no_plane {
         d.format = if (118..=120).contains(&desc.format) {
             53
@@ -641,6 +654,7 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
+        copy_d32: copy_d32 && plane.is_some(),
         plane,
     }))
 }
@@ -5554,6 +5568,89 @@ float4 lit() : SV_Target { return 1.0; }
             let drawn = matches!(class, 65 | 129);
             assert_eq!(covered, drawn, "texel {i}, class {class}");
         }
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn d32_twin_edits_are_visible_before_close_and_preserve_later_depth() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let host = crate::host::host().expect("D3D12 test device");
+        let null = std::ptr::null();
+        let desc = ResourceDesc { flags: 6, ..texture(4, 4, 19, 1) };
+        let mut res = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x10, null.cast(), &RESOURCE_IIDS[0], &mut res), S_OK);
+        let depth = host_resource(res).unwrap();
+        let plane = twin_plane_resource(res).unwrap();
+        let dsv = host.dsv(depth, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default()
+        }));
+        let fill = host.new_list().unwrap();
+        fill.twin_use(res, false, true);
+        crate::list::ensure_state(&fill, res, 0x10);
+        unsafe { fill.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(3), 0.75, 7, None) };
+        fill.close();
+        host.execute_sync_internal(&fill);
+
+        // One covered pixel in the title's depth UAV; all others retain the
+        // depth from the preceding list.
+        let list = host.new_list().unwrap();
+        list.twin_use(res, true, true);
+        let (src, bytes) = host.upload_buffer(256).unwrap();
+        unsafe {
+            bytes.cast::<f32>().write(0.);
+            let texture = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(plane), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&src), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R32_TYPELESS, Width: 1, Height: 1, Depth: 1, RowPitch: 256,
+                    },
+                }},
+            };
+            list.list.ResourceBarrier(&[crate::host::transition(plane,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.CopyTextureRegion(&texture, 0, 0, 0, &source, None);
+            list.list.ResourceBarrier(&[crate::host::transition(plane,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+        list.twins_written();
+        list.twin_use(res, false, true);
+        crate::list::ensure_state(&list,res,0x800);
+        let (early, _) = crate::capture::read_back_of(&host.device, &list.list, depth, 0).unwrap();
+        crate::list::ensure_state(&list,res,0x10);
+        let next = RECT { left: 1, right: 2, top: 0, bottom: 1 };
+        unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, Some(&[next])) };
+        list.close();
+        host.execute_sync_internal(&list);
+        let last = host.new_list().unwrap();
+        last.twin_use(res, false, false);
+        crate::list::ensure_state(&last,res,0x800);
+        let (late, _) = crate::capture::read_back_of(&host.device, &last.list, depth, 0).unwrap();
+        let (stencil, _) = crate::capture::read_back_of(&host.device, &last.list, depth, 1).unwrap();
+        last.close();
+        host.execute_sync_internal(&last);
+        let first_three = |r: &ID3D12Resource| unsafe {
+            let mut ptr = std::ptr::null_mut();
+            r.Map(0,None,Some(&mut ptr)).unwrap();
+            let v = ptr.cast::<[f32;3]>().read();
+            r.Unmap(0,None); v
+        };
+        let early = first_three(&early);
+        let late = first_three(&late);
+        let st = unsafe {
+            let mut ptr=std::ptr::null_mut();
+            stencil.Map(0,None,Some(&mut ptr)).unwrap();
+            let v=ptr.cast::<[u8;3]>().read(); stencil.Unmap(0,None); v
+        };
+        eprintln!("before close {early:?}, after next depth write {late:?}, stencil {st:?}");
+        assert_eq!(early, [0., 0.75, 0.75]);
+        assert_eq!(late, [0., 0.5, 0.75]);
+        assert_eq!(st, [7;3]);
+        crate::object::release(res);
     }
 
     #[test]
