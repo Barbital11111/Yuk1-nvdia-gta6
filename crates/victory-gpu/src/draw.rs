@@ -2148,7 +2148,7 @@ impl State {
             return memory.map_or(0, |m| m.base);
         }
         // All of every group, unless the dispatch says otherwise.
-        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
+        if matches!(kind, victory_shader::emit::USER_DISPATCH_THREADS_X | victory_shader::emit::USER_GROUP_BASE_X) {
             return 0;
         }
         // (Fox T, `VICTORY_PROBE_RAYS`) The structures are empty: never built.
@@ -6128,8 +6128,23 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         split.part(2);
-        // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        // Split only when the translated shader consumes a logical group origin.
+        let wide = (kind == DISPATCH && max == 1 && count.is_none())
+            .then(|| compute_word(p, victory_shader::emit::USER_GROUP_BASE_X))
+            .flatten()
+            .and_then(|(param, word)| {
+                p.wide_signature
+                    .get_or_init(|| {
+                        let host = crate::host::host()?;
+                        if crate::indirect::amd(&host.device) {
+                            return None;
+                        }
+                        wide::signature(&p.root, param, word)
+                    })
+                    .as_ref()
+                    .map(|sig| (sig, param))
+            });
+        let batch = if wide.is_none() && batches() > 0 && max == 1 && count.is_none() {
             #[cfg(feature = "diagnostics")]
             crate::host::refresh_kind(6);
             args.refresh(list, arguments, len);
@@ -6209,7 +6224,9 @@ impl State {
                         "indirect arguments clamped on their own"
                     })
                 });
-                let bounded = if windowed && records > 1 {
+                let bounded = if wide.is_some() {
+                    crate::indirect::bound_wide(list, (&args.buffer, offset))
+                } else if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
@@ -6270,14 +6287,21 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
+            if let Some((sig, param)) = wide {
+                wide::execute(list, sig, &bounded);
+                if let Some(given) = self.given[1].get_mut(param as usize) {
+                    *given = GivenRoot::None;
+                }
+            } else {
+                list.list.ExecuteIndirect(
+                    &signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            }
         };
         #[cfg(feature = "diagnostics")]
         list.pass_end();
@@ -6394,6 +6418,8 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     let word = stage.translated().host.user_data.iter().find(|u| u.root == RootType::Other(kind))?;
     Some((param, word.index))
 }
+
+mod wide;
 
 #[cfg(test)]
 mod thread_tests {

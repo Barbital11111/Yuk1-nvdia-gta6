@@ -130,7 +130,7 @@ pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUP_BASE_X, USER_NAN_SLOT, USER_BVH_EMPTY, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -1696,7 +1696,13 @@ fn emit_program_plain(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    // Only the FinalGather family has a verified single-record dispatch beyond 65,535.
+    let group_base = native.stage == HwStage::Cs
+        && c.part(FourCC::PSV0).is_some_and(|part| {
+            part.data.split(|&b| b == 0).any(|name| name.starts_with(b"CS_FinalGather_"))
+        })
+        && std::env::var_os("VICTORY_WIDE_DISPATCH").is_none_or(|v| v != "0");
+    let l = lower::lower_with_origin(&lower::Parts {
         native,
         p,
         st,
@@ -1706,7 +1712,7 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    }, group_base)?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

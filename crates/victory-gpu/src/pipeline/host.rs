@@ -509,6 +509,7 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    pub(crate) wide_signature: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -766,6 +767,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                wide_signature: Default::default(),
                 compute: true,
                 mesh: false,
                 pso,
@@ -819,6 +821,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                wide_signature: Default::default(),
                 compute: false,
                 mesh: true,
                 pso,
@@ -935,6 +938,7 @@ impl HostPipeline {
             "host graphics state"
         );
         Some(HostPipeline {
+            wide_signature: Default::default(),
             compute: false,
             mesh: false,
             pso,

@@ -118,7 +118,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
         // Up to WIDEST groups in x run as asked (`widest`).
+#ifdef SPLIT_X
+        g = min(g, uint3(g.x <= GROUPS ? GROUPS : 65535u, 65535u, 65535u));
+#else
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+#endif
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
@@ -223,7 +227,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (over) {
             groups = uint3(0, 0, 0);
         }
+#ifdef SPLIT_X
+        uint chunks = groups.y && groups.z ? (groups.x + 65534u) / 65535u : 0;
+        dst_args.Store(0, chunks);
+        for (uint i = 0; i < chunks; ++i) {
+            uint base = 65535u * i;
+            dst_args.Store4(4 + 16*i, uint4(base, min(65535u, groups.x-base), groups.yz));
+        }
+#else
         dst_args.Store3(dst_at, groups);
+#endif
         for (uint off = 12; off < stride; off += 4) {
             dst_args.Store(dst_at + off, src_args.Load(src_at + off));
         }
@@ -402,6 +415,20 @@ pub(crate) fn bound(
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+}
+
+/// One guest record, with up to ceil(2^20 / 65535) host dispatches.
+pub(crate) const X_CHUNKS: u32 = (1u32 << 20).div_ceil(65_535);
+
+pub(crate) fn bound_wide(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<ID3D12Resource> {
+    static PIPE: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    let pipeline = PIPE.get_or_init(|| {
+        make_from(&host()?.device, &format!("#define SPLIT_X 1\n{SOURCE}"))
+            .map_err(|error| tracing::warn!(%error, "could not prepare wide dispatch"))
+            .ok()
+    }).as_ref()?;
+    let dst = list.indirect_scratch(u64::from(4 + 16 * X_CHUNKS))?;
+    clamp_into(list, pipeline, &dst, list.budget()?, src, None, (2, 12, 1), false).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will

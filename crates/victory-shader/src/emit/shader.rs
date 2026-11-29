@@ -115,6 +115,8 @@ pub const USER_NAN_SLOT: u32 = 0x107;
 /// built (the structure builder is off). A node test then answers as for a
 /// structure with nothing in it.
 pub const USER_BVH_EMPTY: u32 = 0x108;
+/// Logical X origin for indirect dispatches split at the D3D12 group limit.
+pub const USER_GROUP_BASE_X: u32 = 0x109;
 /// (Fox T, `VICTORY_NAN_METER=1`) The root UAV `u<SLOT_NAN>` in
 /// [`ROOT_CBV_SPACE`]: per program ([`USER_NAN_SLOT`]) four dwords: NaNs and
 /// infinities stored through typed views (images, typed buffers), NaNs and

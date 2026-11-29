@@ -145,8 +145,13 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_counted(parts, counted_in_threads(parts))
+    lower_with_origin(parts, false)
+}
+
+pub(super) fn lower_with_origin(parts: &Parts, group_base: bool) -> Result<Lowered, ShaderError> {
+    lower_program(parts, counted_in_threads(parts), group_base)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -228,10 +233,17 @@ pub fn base_reuse() -> bool {
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
+#[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_program(parts, counted, false)
+}
+
+fn lower_program(parts: &Parts, counted: bool, group_base: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let mut lower = Lower::new(parts, &bad);
+        lower.group_base = group_base;
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -382,6 +394,7 @@ fn half_shift(width: u32) -> u32 {
 }
 
 struct Lower<'a> {
+    group_base: bool,
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
@@ -1731,6 +1744,7 @@ impl<'a> Lower<'a> {
             }
         }
         Lower {
+            group_base: false,
             s,
             x,
             bad,
@@ -3034,11 +3048,15 @@ impl<'a> Lower<'a> {
 
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
-        let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
-        Val::I32(
-            self.s
-                .op(entry, name, Attr::ReadNone, self.s.t.i32, opcode, &[c]),
-        )
+        let entry = self.s.entry;
+        let component = self.s.m.i32(u32::from(c));
+        let id = self.s.op(entry, name, Attr::ReadNone, self.s.t.i32, opcode, &[component]);
+        if self.group_base && opcode == 94 && c == 0 {
+            let origin = self.host_word(RootType::Other(super::shader::USER_GROUP_BASE_X), 0, 0);
+            Val::I32(self.s.m.bin(entry, Bin::Add, id, origin))
+        } else {
+            Val::I32(id)
+        }
     }
 
     fn find_input(&self, row: u8, channel: u8) -> Option<(usize, u8)> {
