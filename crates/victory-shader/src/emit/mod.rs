@@ -103,6 +103,9 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod water_tile_append;
+#[cfg(all(test, windows))]
+mod water_tile_append_tests;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -589,7 +592,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -601,6 +604,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if c.digest == water_tile_append::CONTAINER_ID
+        && lower::host_max_wave() == 32
+        && std::env::var_os("VICTORY_TRANSMISSION_LANE_APPEND").is_some_and(|v| v == "1")
+    {
+        water_tile_append::rewrite(&mut native)?;
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
